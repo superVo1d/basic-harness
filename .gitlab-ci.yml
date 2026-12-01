@@ -7,7 +7,7 @@ stages: [test, build, deploy]
 
 test:
   stage: test
-  image: ghcr.io/astral-sh/uv:0.13.5-python3.12-bookworm-slim
+  image: ghcr.io/astral-sh/uv:0.13.5-python3.12-trixie-slim
   services:
     - name: postgres:16-alpine
       alias: postgres
