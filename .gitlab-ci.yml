@@ -1,0 +1,98 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "main"'
+
+stages: [test, build, deploy]
+
+test:
+  stage: test
+  image: ghcr.io/astral-sh/uv:0.13.5-python3.12-trixie-slim
+  services:
+    - name: postgres:16-alpine
+      alias: postgres
+  variables:
+    POSTGRES_DB: agent_ci
+    POSTGRES_USER: agent_ci
+    POSTGRES_PASSWORD: disposable_ci_password
+  script:
+    - uv sync --locked --no-dev
+    - DATABASE_URL='' .venv/bin/python -m unittest discover -s tests -t . -q
+    - |
+      DATABASE_URL="postgresql://agent_ci:disposable_ci_password@postgres:5432/agent_ci" \
+      .venv/bin/python - <<'PY'
+      import asyncio
+      from agent import db
+
+      async def main():
+          try:
+              await db.migrate()
+              if not await db.health():
+                  raise RuntimeError("PostgreSQL readiness check failed")
+          finally:
+              await db.close_pool()
+
+      asyncio.run(main())
+      PY
+
+.build:
+  stage: build
+  image:
+    name: moby/buildkit:rootless
+    entrypoint: [""]
+  variables:
+    BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
+build:verify:
+  extends: .build
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  script:
+    - buildctl-daemonless.sh build --frontend dockerfile.v0 --local context=. --local dockerfile=.
+
+build:
+  extends: .build
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "main"'
+  script:
+    - |
+      umask 077
+      mkdir -p "$HOME/.docker"
+      auth=$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')
+      printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$CI_REGISTRY" "$auth" > "$HOME/.docker/config.json"
+      buildctl-daemonless.sh build \
+        --frontend dockerfile.v0 --local context=. --local dockerfile=. \
+        --metadata-file image-metadata.json \
+        --output "type=image,name=$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA,push=true"
+      digest=$(sed -nE 's/^[[:space:]]*"containerimage.digest":[[:space:]]*"(sha256:[a-f0-9]{64})".*/\1/p' image-metadata.json)
+      test -n "$digest"
+      printf 'RELEASE_IMAGE=%s@%s\n' "$CI_REGISTRY_IMAGE" "$digest" > release.env
+  artifacts:
+    reports:
+      dotenv: release.env
+    expire_in: 30 days
+
+.deploy:
+  stage: deploy
+  image: alpine:3.22
+  needs: [build]
+  before_script:
+    - apk add --no-cache openssh-client
+    - chmod 400 "$SSH_PRIVATE_KEY"
+  script:
+    - sh deploy/gitlab-deploy.sh
+
+deploy:dev:
+  extends: .deploy
+  environment: dev
+  resource_group: dev
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+
+deploy:main:
+  extends: .deploy
+  environment: main
+  resource_group: main
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: manual
+      allow_failure: false

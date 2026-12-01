@@ -7,6 +7,7 @@ from typing import List, Optional
 import uuid
 
 from agent.registry import tool
+from agent.workspace import current_session_id
 
 
 logger = logging.getLogger(__name__)
@@ -58,12 +59,22 @@ TODO_SCHEMA = {
 }
 
 
-STATE = {
-    "todo_list": {
-        "todos": [],
-        "revision": 0,
-    }
-}
+STATE: dict[str, dict] = {}
+
+
+def _store(session_id: str) -> dict:
+    store = STATE.get(session_id)
+    if store is None:
+        store = {"todos": [], "revision": 0}
+        STATE[session_id] = store
+    return store
+
+
+def _session_id(ctx: dict | None) -> str:
+    raw = (ctx or {}).get("session_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return current_session_id()
 
 
 _VALID_STATUS = ("pending", "in_progress", "completed", "cancelled")
@@ -106,9 +117,13 @@ def _todo_status(todos: List[dict]):
 
 
 @tool(name="todo_list", schema=TODO_SCHEMA)
-def todo_list(todos: Optional[List[dict]] = None, merge: bool = False) -> str:
+def todo_list(
+    todos: Optional[List[dict]] = None,
+    merge: bool = False,
+    ctx: dict | None = None,
+) -> str:
     """Plan before do anything."""
-    store = STATE["todo_list"]
+    store = _store(_session_id(ctx))
 
     if todos is None:
         return json.dumps({

@@ -1,0 +1,116 @@
+networks:
+  assembly-line-client_default:
+    name: ${CLIENT_NETWORK:-assembly-line-client_default}
+    external: true
+  agent_loop_default:
+    name: ${AGENT_NETWORK:-agent_loop_default}
+    external: true
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-agent}
+      POSTGRES_USER: ${POSTGRES_USER:-agent}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  app:
+    image: ${AGENT_IMAGE:-agent-loop:local}
+    build: .
+    restart: unless-stopped
+    # Host isolation runtime. gVisor (runsc) is Linux-only: on the deploy host
+    # keep the default; on macOS/Docker Desktop for local dev set
+    # SANDBOX_RUNTIME=runc so compose does not look for runsc.
+    runtime: ${SANDBOX_RUNTIME:-runsc}
+    # The cell keeps its own boundary through the sandbox backend; the probe in
+    # SANDBOX_BACKEND=auto decides. gVisor setups usually run seccomp alone.
+    security_opt:
+      - seccomp=unconfined
+    env_file:
+      - .env
+    environment:
+      API_KEY_PEPPER_FILE: /run/secrets/api_key_pepper
+      MCP_TOKEN_KEY_FILE: /run/secrets/mcp_token_key
+      DEFAULT_USER_KEY_FILE: /run/secrets/default_user_key
+      OPENAI_API_KEY_FILE: /run/secrets/openai_api_key
+      TAVILY_API_KEY_FILE: /run/secrets/tavily_api_key
+      MCP_HOST_GATEWAY: ${MCP_HOST_GATEWAY:-host.docker.internal}
+    secrets:
+      - postgres_password
+      - api_key_pepper
+      - mcp_token_key
+      - default_user_key
+      - openai_api_key
+      - tavily_api_key
+    networks:
+      - default
+      - assembly-line-client_default
+      - agent_loop_default
+    depends_on:
+      db:
+        condition: service_healthy
+    expose:
+      - "8642"
+    ports:
+      - "${APP_BIND_HOST:-127.0.0.1}:${APP_PORT:-8642}:8642"
+    volumes:
+      - data:/app/data
+      - logs:/app/logs
+      - ./data/users:/app/data/users
+      - ./skills:/app/skills:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8642/ready', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "${NGINX_PORT:-80}:80"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 6
+
+volumes:
+  pgdata:
+  data:
+  logs:
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  api_key_pepper:
+    file: ./secrets/api_key_pepper
+  mcp_token_key:
+    file: ./secrets/mcp_token_key
+  default_user_key:
+    file: ./secrets/default_user_key
+  openai_api_key:
+    file: ./secrets/openai_api_key
+  tavily_api_key:
+    file: ./secrets/tavily_api_key

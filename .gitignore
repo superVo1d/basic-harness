@@ -2,19 +2,35 @@
 build/
 dist/
 
+.DS_Store
+
 .env
 .env.*
+!.env.example
 *.log
+secrets/
 
 data/sessions/*
 data/workspaces/*
+data/artifacts/
+data/responses/
+data/users/
+data/*.db
+data/*.db-*
+data/cli_history
+data/skills/
+data/session_skills/
+data/mcp.json
+data/mcp-tokens/
+skills/
 
 .ruff_cache
 
-__pycache__
 __pycache__
 
 .venv
 venv
 
 logs
+
+/data/profiles/

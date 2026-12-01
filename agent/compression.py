@@ -53,7 +53,8 @@ def _need_compact(messages) -> bool:
 def _create_summary(messages: List[dict], previous: str | None = None) -> str | None:
     prompt = SUMMARIZE
     if previous:
-        prompt += f"\n\nPREVIOUS SUMMARY:\n{previous}\n\nUpdate it, incorporating the new turns."
+        prompt += f"\n\nPREVIOUS SUMMARY:\n{
+            previous}\n\nUpdate it, incorporating the new turns."
     try:
         response = call_model(
             [{"role": "system", "content": prompt},
@@ -64,6 +65,13 @@ def _create_summary(messages: List[dict], previous: str | None = None) -> str | 
         logger.error("summary failed: %s", e)
         return None
     return response.output_text
+
+
+def compression_needed(session: Session) -> bool:
+    return (
+        len(session.history) - settings.protect_last_n > session.summary_upto
+        and _need_compact(session.history)
+    )
 
 
 def maybe_compress(session: Session) -> bool:
@@ -85,4 +93,5 @@ def maybe_compress(session: Session) -> bool:
     session.summary = summary
     session.summary_upto = cut
     logger.info("compacted %d messages (est %d > budget %d)", len(middle), est, budget)
+    session._flush()
     return True
