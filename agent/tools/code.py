@@ -1,109 +1,75 @@
-"""execute_code: run a Python snippet in the session workspace.
+"""execute_code: a persistent Python subprocess for the session workspace.
 
-Plain subprocess, NOT a sandbox: the child gets a scrubbed environment and runs
-with the workspace as its cwd, but there is no filesystem/network isolation. Treat
-this as guardrails for a local personal agent, not a security boundary.
+The child is confined by the active sandbox backend (seatbelt on macOS,
+bubblewrap on Linux) to the workspace plus the Python runtime. It has no IP
+network. It may call a whitelist of agent tools over RPC.
 """
 
 from __future__ import annotations
 
 import json
-import logging
-import os
-import subprocess
-import sys
 
+from agent.kernel import run_code
 from agent.registry import tool
-from agent.workspace import workspace_dir
+from agent.sandbox import available as sandbox_available
+from agent.workspace import reset_current_session, set_current_session
 
-logger = logging.getLogger(__name__)
 
 TIMEOUT = 30
-MAX_OUTPUT = 8000
-
-# env names safe to pass to the child (by prefix)
-_SAFE_ENV_PREFIXES = (
-    "PATH", "HOME", "USER", "LANG", "LC_", "TERM", "TMPDIR", "TMP", "TEMP",
-    "SHELL", "VIRTUAL_ENV", "CONDA",
-)
-# substrings that mark a secret -> dropped regardless of the whitelist
-_SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD",
-                   "PASSWD", "CREDENTIAL", "AUTH", "SESSION")
-
 
 EXECUTE_CODE_SCHEMA = {
     "type": "function",
     "name": "execute_code",
     "description": (
-        "Run a short Python snippet. Use for computation, data munging or generating "
-        "files in the session workspace. The code runs with the workspace as its cwd; "
-        "files written there persist as artifacts. Only stdout/stderr is returned, so "
-        "keep output short. Not a real sandbox (no network/filesystem isolation)."
+        "Run Python in the session workspace. Variables persist across calls in "
+        "this session. Import tools and call them with keywords; each returns a dict, "
+        "not a JSON string:\n"
+        "    from agent_tools import read_file, write_file, patch, search_files, "
+        "todo_list, web_search, web_extract\n"
+        "web_search and web_extract are present only when configured. "
+        "The cell can read and write only the session workspace and has no network: "
+        "ssh, scp, and http from the cell fail. "
+        "A file written here is a draft, not a delivered result. "
+        "reset=true starts a fresh interpreter (variables are lost)."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "code": {"type": "string", "description": "Python source to execute."},
-            "timeout": {"type": "integer", "default": TIMEOUT,
-                        "description": "Seconds before the run is killed."},
+            "timeout": {
+                "type": "integer",
+                "default": TIMEOUT,
+                "description": "Seconds before the run is killed.",
+            },
+            "reset": {
+                "type": "boolean",
+                "default": False,
+                "description": "Restart the interpreter before running.",
+            },
         },
         "required": ["code"],
     },
 }
 
 
-def _is_secret_env_name(name: str) -> bool:
-    upper = name.upper()
-    return any(marker in upper for marker in _SECRET_MARKERS)
-
-
-def _scrub_child_env(source_env: dict[str, str]) -> dict[str, str]:
-    """Whitelisted, secret-free environment for the child process."""
-    env: dict[str, str] = {}
-    for name, value in source_env.items():
-        if _is_secret_env_name(name):
-            continue
-        if name.startswith(_SAFE_ENV_PREFIXES):
-            env[name] = value
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    return env
-
-
-def _clip(text: str) -> str:
-    if len(text) <= MAX_OUTPUT:
-        return text
-    half = MAX_OUTPUT // 2
-    return f"{text[:half]}\n... [{len(text) - MAX_OUTPUT} chars omitted] ...\n{text[-half:]}"
-
-
-def _has_python() -> bool:
-    return bool(sys.executable)
-
-
-@tool(name="execute_code", schema=EXECUTE_CODE_SCHEMA, check_fn=_has_python)
-def execute_code(code: str, timeout: int = TIMEOUT) -> str:
-    """Run a Python snippet with the session workspace as cwd."""
-    workspace = workspace_dir()
-    script = workspace / "_cell.py"
-    script.write_text(code, encoding="utf-8")
+@tool(name="execute_code", schema=EXECUTE_CODE_SCHEMA, check_fn=sandbox_available)
+def execute_code(code: str, timeout: int = TIMEOUT, reset: bool = False, ctx: dict | None = None) -> str:
+    """Run a Python cell in the session kernel."""
+    session_id = (ctx or {}).get("session_id") or "default"
+    token = set_current_session(session_id)
     try:
-        proc = subprocess.run(
-            [sys.executable, str(script)],
-            cwd=str(workspace),
-            env=_scrub_child_env(dict(os.environ)),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+        try:
+            seconds = int(timeout)
+        except (TypeError, ValueError):
+            seconds = TIMEOUT
+        result = run_code(
+            session_id,
+            code,
+            timeout=seconds,
+            reset=bool(reset),
+            ctx={"session_id": session_id},
+            cancel=(ctx or {}).get("cancel"),
         )
-    except subprocess.TimeoutExpired:
-        return json.dumps({"error": f"timeout after {timeout}s"}, ensure_ascii=False)
+        return json.dumps(result, ensure_ascii=False)
     finally:
-        script.unlink(missing_ok=True)
-
-    return json.dumps({
-        "exit_code": proc.returncode,
-        "stdout": _clip(proc.stdout or ""),
-        "stderr": _clip(proc.stderr or ""),
-    }, ensure_ascii=False)
+        reset_current_session(token)

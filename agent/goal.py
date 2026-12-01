@@ -46,10 +46,14 @@ def _parse_verdict(text: str) -> dict | None:
         return None
 
 
-def judge(session: Session) -> dict:
-    """Ask the judge model for a verdict; fail open (continue) on any error."""
-    last = session.history[-1] if session.history else {}
-    response_text = last.get("content", "") if isinstance(last, dict) else str(last)
+def judge(session: Session, response_text: str | None = None) -> dict:
+    """Ask the judge model for a verdict; fail open (continue) on any error.
+
+    Pass the turn's assistant text. The history tail may be a tool row, which is
+    not the deliverable the judge should score.
+    """
+    if response_text is None:
+        response_text = _last_assistant_text(session)
     try:
         resp = call_model([
             {"role": "system", "content": JUDGE_SYSTEM_PROMPT},
@@ -67,6 +71,45 @@ def judge(session: Session) -> dict:
     return {"verdict": data["verdict"], "reason": data.get("reason", "")}
 
 
+def _last_assistant_text(session: Session) -> str:
+    for msg in reversed(session.history):
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str) and content.strip():
+            return content
+    return ""
+
+
 def continuation_message(goal: str) -> dict:
     """Get message to continue conversation."""
     return {"role": "user", "content": CONTINUATION.format(goal=goal)}
+
+
+def apply_turn_goal(session: Session, text: str) -> str | None:
+    """Set the Ralph goal only when this message is `/goal <task>`.
+
+    Any other message clears the goal, so the loop does not keep going.
+    `/goal` with no task returns None and leaves the goal untouched.
+    """
+    task = _goal_task(text)
+    if task is None:
+        session.goal = None
+        return text
+    if not task:
+        return None
+    session.goal = task
+    return task
+
+
+def _goal_task(text: str) -> str | None:
+    """The task after `/goal`, ``''`` when the command is empty, else None."""
+    stripped = text.strip()
+    if stripped == "/goal":
+        return ""
+    marker = "/goal"
+    if not stripped.startswith(marker):
+        return None
+    if not stripped[len(marker)].isspace():
+        return None
+    return stripped[len(marker):].strip()

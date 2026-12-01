@@ -2,30 +2,36 @@
 
 from __future__ import annotations
 import base64
-import io
 import json
 import logging
+from io import BytesIO
 from typing import List
 
 import aiohttp
+from PIL import Image
 
 from agent.inference import call_vqa_model
 from agent.registry import tool
+from agent.tools.files import _MAX_IMAGE, _resolve, host_visible_url, image_mime
 from agent.utils import run_sync
+from agent.workspace import current_session_id
 
 
 logger = logging.getLogger(__name__)
+_VISION_EDGE = 1024
 
 
 VISION_ANALYZE_SCHEMA = {
     "type": "function",
     "name": "vision_analyze",
-    "description": """
-        Describe images by source URL and answer questions about them.
-        Provide a detailed description of the image content, including objects,
-        people, text, and any other relevant information.
-        Use the provided question to focus your analysis and provide a clear and concise answer.
-    """,
+    "description": (
+        "Look at images and answer a question about them. "
+        "Each source is an http(s) URL or a path in the session workspace "
+        "(the path returned by download_file, relative or absolute inside the workspace). "
+        "A source that cannot be loaded is listed in failures; the rest are still answered. "
+        "A picture whose long side is over 1024 pixels is scaled down to 1024 before the model sees it. "
+        "A container-only URL (host.docker.internal) is returned unchanged."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -44,60 +50,108 @@ VISION_ANALYZE_SCHEMA = {
 }
 
 
-def _is_local_file(path: str) -> bool:
-    return not (path.startswith("http://") or path.startswith("https://"))
+def _is_remote(path: str) -> bool:
+    return path.startswith("http://") or path.startswith("https://")
 
 
-async def _image_to_url(image_url: str) -> str:
-    """Convert image data to data URL."""
+def _fit_vision(data: bytes) -> bytes:
+    """Scale a picture so its long side is at most 1024. Smaller pictures stay."""
     try:
-        if _is_local_file(image_url):
-            return image_url
-        else:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(image_url) as response:
-                    if response.status != 200:
-                        raise ValueError(
-                            f"Failed to fetch image from {image_url}:\
-                                {response.status}")
-                    image_data = await response.read()
-                    image_bytes = io.BytesIO(image_data)
-        return 'data:image/jpeg;base64,' \
-            + base64.b64encode(image_bytes.getvalue()).decode("utf-8")
+        with Image.open(BytesIO(data)) as image:
+            image.load()
+            width, height = image.size
+            longest = max(width, height)
+            if longest <= _VISION_EDGE:
+                return data
+            scale = _VISION_EDGE / longest
+            resized = image.resize(
+                (max(1, round(width * scale)), max(1, round(height * scale))),
+                Image.Resampling.LANCZOS,
+            )
+            if resized.mode not in ("RGB", "L"):
+                resized = resized.convert("RGB")
+            buffer = BytesIO()
+            resized.save(buffer, format="JPEG", quality=85)
+            return buffer.getvalue()
+    except Exception:
+        return data
+
+
+def _data_url(data: bytes) -> str:
+    data = _fit_vision(data)
+    mime = image_mime(data)
+    if mime is None:
+        raise ValueError("not a png, jpeg, webp, or gif")
+    return f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+
+
+def _local_bytes(path: str, session_id: str | None = None) -> bytes:
+    target = _resolve(
+        session_id if session_id is not None else current_session_id(), path)
+    if target is None:
+        raise ValueError("invalid path")
+    if not target.is_file():
+        raise ValueError(f"file not found: {path}")
+    data = target.read_bytes()
+    if len(data) > _MAX_IMAGE:
+        raise ValueError("image is larger than 15MB")
+    return data
+
+
+async def _remote_bytes(url: str) -> bytes:
+    url = host_visible_url(url)
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(url) as response:
+            if response.status != 200:
+                raise ValueError(f"HTTP {response.status} for {url}")
+            data = await response.content.read(_MAX_IMAGE + 1)
+    if len(data) > _MAX_IMAGE:
+        raise ValueError("image is larger than 15MB")
+    return data
+
+
+def _load(source: str, session_id: str) -> str:
+    """Return a data URL. Local files are read on this thread, where the session is known."""
+    try:
+        data = run_sync(_remote_bytes(source)) if _is_remote(
+            source) else _local_bytes(source, session_id)
+        return _data_url(data)
     except Exception as e:
-        raise ValueError(f"Error fetching image from {image_url}: {e}")
+        raise ValueError(f"Error fetching image from {source}: {e}") from e
 
 
 @tool(name="vision_analyze", schema=VISION_ANALYZE_SCHEMA)
-def vision_analyze(sources: List[str], question: str) -> str:
+def vision_analyze(ctx: dict, sources: List[str], question: str) -> str:
     """Analyze image."""
-    content = [
-        {
-            "type": "input_text",
-            "text": question
-        },
-    ]
+    session_id = (ctx or {}).get("session_id") or current_session_id()
+    content = [{"type": "text", "text": question}]
+    failures = []
     for source in sources:
         try:
-            image_url = run_sync(_image_to_url(source))
             content.append({
-                "type": "input_image",
-                "image_url": image_url
+                "type": "image_url",
+                "image_url": {"url": _load(source, session_id)},
             })
         except Exception as e:
-            return json.dumps({
-                "error": str(e)
-            }, ensure_ascii=False)
+            failures.append({"source": source, "error": str(e)})
+    if len(content) == 1:
+        return json.dumps({
+            "error": "no images could be loaded",
+            "failures": failures,
+        }, ensure_ascii=False)
 
     messages = [{"role": "user", "content": content}]
 
     try:
         response = call_vqa_model(messages=messages)
     except Exception as e:
-        return json.dumps({
-            "error": str(e)
-        }, ensure_ascii=False)
+        payload = {"error": str(e)}
+        if failures:
+            payload["failures"] = failures
+        return json.dumps(payload, ensure_ascii=False)
 
-    return json.dumps({
-        "response": response.output_text,
-    }, ensure_ascii=False)
+    payload = {"response": response.output_text}
+    if failures:
+        payload["failures"] = failures
+    return json.dumps(payload, ensure_ascii=False)
