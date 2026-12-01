@@ -1,0 +1,9 @@
+services:
+  app:
+    init: true
+    command:
+      - python
+      - /app/dev_reload.py
+    volumes:
+      - ./agent:/app/agent:ro
+      - ./deploy/dev_reload.py:/app/dev_reload.py:ro

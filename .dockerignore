@@ -1,0 +1,10 @@
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!agent/
+!agent/**
+!deploy/
+!deploy/entrypoint.sh
+**/__pycache__
+**/*.pyc
