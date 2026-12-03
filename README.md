@@ -36,7 +36,15 @@ Create a personal profile with `POST /api/v1/profiles`:
 ```
 
 - `GET /api/v1/profiles/resources` lists selectable MCP servers and shared and
-  personal skills.
+  personal skills. MCP entries come from the shared `data/mcp.json` catalog
+  and from the user's own servers. A personal server replaces a shared server
+  of the same name. The profile `mcp` list keeps those names and excludes
+  every other server. Omit the list on a session that has no profile to keep
+  the whole catalog; an empty list keeps none. An admin registers a shared
+  server with `PUT /api/v1/mcp-servers/{name}`. Its token is stored in
+  `mcp_tokens` and is the credential for every user. A token passed for the
+  user (`PUT /api/v1/users/{id}/mcp-tokens/{server}` or on the user's own
+  server) replaces it for that user. The clear text is never returned.
 - `GET /api/v1/profiles` lists your profiles. Use
   `GET`, `PUT`, or `DELETE /api/v1/profiles/{profile_id}` to read, replace, or
   delete one. `GET /api/v1/profiles/{profile_id}/preview` reports resolved and

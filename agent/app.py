@@ -8,7 +8,7 @@ import logging
 from aiohttp import web
 from pydantic import ValidationError
 
-from agent import db, sandbox
+from agent import db, sandbox, syncdb
 from agent.auth import authenticate
 from agent.http.common import CORS, error
 from agent.repos import users
@@ -56,6 +56,7 @@ async def _startup(app: web.Application) -> None:
         logger.info("DATABASE_URL is empty; running in file mode")
         return
     await db.migrate()
+    await asyncio.to_thread(syncdb.open_pool)
     user, generated = await users.ensure_default_user()
     app["default_user_id"] = user.id
     if generated:
@@ -64,3 +65,4 @@ async def _startup(app: web.Application) -> None:
 
 async def _cleanup(app: web.Application) -> None:
     await db.close_pool()
+    syncdb.close_pool()

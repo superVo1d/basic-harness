@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -138,13 +138,15 @@ class McpsServerInfo(BaseModel):
 
 
 class MCPConfig(BaseModel):
-    """Parsed MCP server configuration from mcp.json / per-user store."""
+    """One MCP server from the shared file catalog or a user's registry."""
 
     model_config = {"extra": "allow"}
 
     type: str = "remote"
     url: str | None = None
     enabled: bool = True
+    origin: Literal["shared", "user"] = "shared"
+    overrides_shared: bool = False
 
 
 # ── Errors ──────────────────────────────────────────────────────────────

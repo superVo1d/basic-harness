@@ -27,7 +27,7 @@ from agent.routes.serializers import (
 from agent.routes.validators import history
 from agent.schemas.request import QueuedInput, RunInput
 from agent.session import Session, _current_user_id
-from agent.turns import TURNS
+from agent.turns import TURNS, TurnCapacity
 
 
 logger = logging.getLogger(__name__)
@@ -105,14 +105,29 @@ async def handle_create_run(request: web.Request) -> web.Response:
         return error("Invalid session ID", 400)
     if not await can_open(session_id):
         return error("Session not found", 404, code="session_not_found")
-    run, _ = start_run(session_id, parsed.input, rows, parsed.instructions)
+    try:
+        run, _ = start_run(session_id, parsed.input, rows, parsed.instructions)
+    except TurnCapacity:
+        return error("Too many turns are running", 429, code="turns_full")
     return _run_receipt(run)
 
 
-def start_run(session_id: str, text: str, rows=None, instructions=None, *, existing=False):
+def start_run(
+    session_id: str,
+    text: str,
+    rows=None,
+    instructions=None,
+    *,
+    existing=False,
+    child=False,
+):
     """Start a background turn for a session the caller is authorized to use."""
     run = _new_run(session_id)
-    run.turn = TURNS.start(session_id, cancel=run.cancel)
+    turn = TURNS.start(session_id, cancel=run.cancel, child=child)
+    if turn is None:
+        RUNS.pop(run.id, None)
+        raise TurnCapacity()
+    run.turn = turn
     task = asyncio.create_task(
         _execute_run(run, text, rows, instructions, existing=existing),
     )
@@ -257,6 +272,7 @@ async def _cancel_pending(run: Run) -> bool:
 async def _drain_queue(queues: dict, key: tuple, queue: SessionQueue) -> None:
     try:
         while queue.pending and not queue.paused:
+            waiting = None
             async with lock(key[1]):
                 if not queue.pending or queue.paused:
                     break
@@ -275,7 +291,11 @@ async def _drain_queue(queues: dict, key: tuple, queue: SessionQueue) -> None:
                         queue.active = None
                         await _chat_event(run, "queue.refresh", {})
                     continue
-            await turn.wait_async()
+                waiting = turn
+            if waiting is None:
+                await TURNS.wait_for_room_async()
+            else:
+                await waiting.wait_async()
     finally:
         queue.worker = None
         if not queue.paused and not queue.pending:

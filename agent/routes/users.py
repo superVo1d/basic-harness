@@ -43,6 +43,9 @@ def register(app: web.Application) -> None:
     app.router.add_delete(
         "/api/v1/users/{user_id}/mcp-servers/{name}", handle_delete_mcp_server
     )
+    app.router.add_get("/api/v1/mcp-servers", handle_list_shared_mcp)
+    app.router.add_put("/api/v1/mcp-servers/{name}", handle_set_shared_mcp)
+    app.router.add_delete("/api/v1/mcp-servers/{name}", handle_delete_shared_mcp)
 
 
 def _admin(request: web.Request) -> bool:
@@ -266,6 +269,50 @@ def _parse_mcp_server(raw: dict) -> CreateMcpsServerInput | None:
     if not isinstance(raw, dict):
         return None
     return CreateMcpsServerInput.model_validate(raw, strict=False)
+
+
+async def handle_list_shared_mcp(request: web.Request) -> web.Response:
+    if not db.configured():
+        return _disabled()
+    if not _admin(request):
+        return error("forbidden", 403, err_type="forbidden")
+    return web.json_response({"object": "list", "data": await mcp_servers.list_shared()})
+
+
+async def handle_set_shared_mcp(request: web.Request) -> web.Response:
+    if not db.configured():
+        return _disabled()
+    if not _admin(request):
+        return error("forbidden", 403, err_type="forbidden")
+    name = request.match_info["name"].strip()
+    if not name:
+        return error("name is required", 400)
+    raw, failure = await body(request)
+    if failure is not None:
+        return failure
+    parsed = _parse_mcp_server(raw)
+    if parsed is None:
+        return error("url is required", 400)
+    url, failure = mcp_url(parsed.url)
+    if failure is not None:
+        return failure
+    saved = await mcp_servers.save_shared(
+        name, url=url, token=parsed.token, enabled=parsed.enabled,
+    )
+    if saved is None:
+        return error("url is required", 400)
+    return web.json_response(saved)
+
+
+async def handle_delete_shared_mcp(request: web.Request) -> web.Response:
+    if not db.configured():
+        return _disabled()
+    if not _admin(request):
+        return error("forbidden", 403, err_type="forbidden")
+    name = request.match_info["name"].strip()
+    if not await mcp_servers.delete_shared(name):
+        return error("Server not found", 404, code="server_not_found")
+    return web.json_response({"name": name, "deleted": True})
 
 
 async def handle_delete_mcp_server(request: web.Request) -> web.Response:

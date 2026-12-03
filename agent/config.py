@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -59,7 +59,13 @@ class Settings(BaseSettings):
     # Postgres. Empty keeps the file-backed single-user mode.
     database_url: str = ""
     db_pool_min: int = 1
+    # Size of the async API pool. Worker threads use a second pool of this size.
     db_pool_max: int = 10
+    # Turns running at once, parents and subagents together. A newer message
+    # on a session that is already running still replaces that turn.
+    max_concurrent_turns: int = Field(default=16, ge=1)
+    # How many of those turns may be subagents, and the size of their pool.
+    max_subagent_workers: int = Field(default=8, ge=1)
     # Directory where Docker secrets are mounted.
     secrets_dir: Path = Path("/run/secrets")
 

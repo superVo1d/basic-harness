@@ -1,9 +1,10 @@
 """MCP servers attached to a session.
 
-The server list comes from the per-user ``mcp_servers`` registry. A client
-registers its own server URL and token for a user; the harness does not need
-to know the client's name. ``data/mcp.json`` is only a local fallback for
-tests and development. When neither is present there are no MCP servers.
+``data/mcp.json`` is the shared catalog: every user sees it. A user's
+``mcp_servers`` rows are private and replace a shared server of the same
+name. A session or profile list keeps only the names it contains; every
+other server, shared or personal, is left out. An omitted list keeps every
+enabled server.
 """
 
 from __future__ import annotations
@@ -68,7 +69,6 @@ def schemas_for(session) -> list[dict]:
         getattr(session, "id", ""),
         profile["mcp"] if profile is not None else getattr(session, "mcp", None),
         getattr(session, "user_id", None),
-        strict=profile is not None,
     )
     schemas = []
     for client in clients.values():
@@ -221,18 +221,53 @@ def close_session(session_id: str) -> None:
 
 
 def load_config(user_id: str | None = None) -> dict[str, MCPConfig]:
-    """Per-user registry first, then the local JSON fallback."""
-    if user_id:
-        servers = mcp_server_store.load(user_id)
-        if servers:
-            return {
-                server["name"]: MCPConfig(
-                    type="remote",
-                    url=server["url"],
-                    enabled=server["enabled"],
-                )
-                for server in servers
-            }
+    """Shared catalog, then this user's servers laid over the same names.
+
+    A row with no user is the deployment server. Its credential stays in
+    mcp_tokens and is applied later, so the catalog itself never carries it.
+    """
+    merged = _file_config()
+    for server in mcp_server_store.load_shared():
+        merged[server["name"]] = MCPConfig(
+            type="remote",
+            url=server["url"],
+            enabled=server["enabled"],
+            origin="shared",
+        )
+    if not user_id:
+        return merged
+    for server in mcp_server_store.load(user_id):
+        name = server["name"]
+        merged[name] = MCPConfig(
+            type="remote",
+            url=server["url"],
+            enabled=server["enabled"],
+            origin="user",
+            overrides_shared=name in merged,
+        )
+    return merged
+
+
+def catalog(user_id: str | None = None) -> list[dict]:
+    """Enabled servers a profile may select, shared and personal together."""
+    rows = []
+    for name, cfg in load_config(user_id).items():
+        if cfg.enabled is False:
+            continue
+        if not getattr(cfg, "command", None) and not cfg.url:
+            continue
+        rows.append({
+            "name": name,
+            "origin": cfg.origin,
+            "url": cfg.url,
+            "overrides_shared": cfg.overrides_shared,
+        })
+    rows.sort(key=lambda row: row["name"])
+    return rows
+
+
+def _file_config() -> dict[str, MCPConfig]:
+    """Servers shipped in ``data/mcp.json``. They belong to every user."""
     try:
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -250,7 +285,10 @@ def load_config(user_id: str | None = None) -> dict[str, MCPConfig]:
         for name, cfg in block.items():
             if isinstance(cfg, dict):
                 servers[str(name)] = _expand_env(cfg)
-    return {name: MCPConfig.model_validate(cfg) for name, cfg in servers.items()}
+    return {
+        name: MCPConfig.model_validate({**cfg, "origin": "shared"})
+        for name, cfg in servers.items()
+    }
 
 
 def _expand_env(value):
@@ -265,7 +303,7 @@ def _expand_env(value):
 
 
 def _clients(
-    session_id: str, selected, user_id: str | None = None, *, strict: bool = False,
+    session_id: str, selected, user_id: str | None = None,
 ) -> dict[str, Client]:
     if not session_id:
         return {}
@@ -274,11 +312,14 @@ def _clients(
     with lock:
         cached = _by_session.get(session_id)
         if cached is not None:
-            if strict:
-                return {name: client for name, client in cached.items() if name in selected}
+            if isinstance(selected, list):
+                allowed = {str(name) for name in selected}
+                return {
+                    name: client for name, client in cached.items() if name in allowed
+                }
             return cached
         clients: dict[str, Client | HttpClient] = {}
-        for name, cfg in _selected(user_id, selected, strict=strict):
+        for name, cfg in _selected(user_id, selected):
             client = (
                 HttpClient(name, cfg, session_id, user_id)
                 if _is_remote(cfg)
@@ -300,17 +341,20 @@ def _clients(
         return clients
 
 
-def _selected(user_id: str | None, selected, *, strict: bool = False) -> list[tuple[str, dict]]:
+def _selected(user_id: str | None, selected) -> list[tuple[str, dict]]:
+    """Keep every enabled server, or only the names in a passed list.
+
+    ``None`` attaches the merged catalog. A list excludes every name it does
+    not contain, including shared servers. An empty list attaches nothing.
+    """
     chosen = []
-    # A server with "shared": true stays on even when the session names a shorter list.
     allowed = None if not isinstance(selected, list) else {
         str(name) for name in selected}
     for name, cfg in load_config(user_id).items():
         if cfg.enabled is False:
             continue
         if allowed is not None and name not in allowed:
-            if strict or getattr(cfg, "shared", None) is not True:
-                continue
+            continue
         if not getattr(cfg, "command", None) and not cfg.url:
             logger.warning("mcp %s has no command or url", name)
             continue

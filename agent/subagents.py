@@ -53,6 +53,7 @@ def deleting_parent(user_id: str | None, session_id: str):
 async def spawn(parent: Session, task: SubagentTask):
     """Persist a child and start its turn. Release the slot on completion."""
     from agent.routes.runs import start_run
+    from agent.turns import TurnCapacity
 
     if parent.role != "main" or parent.delegation_depth:
         raise DelegationLimit("Subagents cannot delegate")
@@ -87,7 +88,10 @@ async def spawn(parent: Session, task: SubagentTask):
         )
         if not await child.save():
             raise RuntimeError("Could not save subagent session")
-        run, worker = start_run(child.id, task.prompt(), existing=True)
+        run, worker = start_run(child.id, task.prompt(), existing=True, child=True)
+    except TurnCapacity:
+        release()
+        raise DelegationLimit("Too many turns are running")
     except BaseException:
         release()
         raise

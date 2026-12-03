@@ -72,6 +72,51 @@ class UserTokenTests(unittest.TestCase):
         ):
             self.assertEqual(bearer("session", "server", "user"), "record-token")
 
+    def test_the_shared_token_is_used_when_the_user_has_none(self):
+        with (
+            patch("agent.mcp_oauth.mcp_token_store.configured", return_value=True),
+            patch("agent.mcp_oauth.mcp_token_store.load", return_value=None),
+            patch("agent.mcp_oauth.mcp_server_store.configured", return_value=True),
+            patch("agent.mcp_oauth.mcp_server_store.get", return_value=None),
+            patch(
+                "agent.mcp_oauth.mcp_token_store.load_shared",
+                return_value="shared-secret",
+            ) as shared,
+        ):
+            self.assertEqual(bearer("session", "hub", "user"), "shared-secret")
+        shared.assert_called_once_with("hub")
+
+    def test_a_passed_user_token_replaces_the_shared_token(self):
+        with (
+            patch("agent.mcp_oauth.mcp_token_store.configured", return_value=True),
+            patch("agent.mcp_oauth.mcp_token_store.load", return_value="user-secret"),
+            patch("agent.mcp_oauth.mcp_server_store.configured", return_value=True),
+            patch(
+                "agent.mcp_oauth.mcp_token_store.load_shared",
+                return_value="shared-secret",
+            ) as shared,
+        ):
+            self.assertEqual(bearer("session", "hub", "user"), "user-secret")
+        shared.assert_not_called()
+
+    def test_a_personal_server_without_a_token_does_not_borrow_the_shared_one(self):
+        owned = {
+            "name": "hub", "url": "http://user.test/mcp",
+            "token": None, "enabled": True,
+        }
+        with (
+            patch("agent.mcp_oauth.mcp_token_store.configured", return_value=True),
+            patch("agent.mcp_oauth.mcp_token_store.load", return_value=None),
+            patch("agent.mcp_oauth.mcp_server_store.configured", return_value=True),
+            patch("agent.mcp_oauth.mcp_server_store.get", return_value=owned),
+            patch(
+                "agent.mcp_oauth.mcp_token_store.load_shared",
+                return_value="shared-secret",
+            ) as shared,
+        ):
+            self.assertEqual(bearer("session", "hub", "user"), "")
+        shared.assert_not_called()
+
     def test_a_user_write_goes_to_the_database(self):
         record = {"access_token": "new-token", "expires_at": 0}
         with patch("agent.mcp_oauth.mcp_token_store.configured", return_value=True), patch(

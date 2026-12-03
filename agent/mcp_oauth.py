@@ -398,14 +398,23 @@ def _normalize(data) -> dict:
 
 
 def _load(session_id: str, server: str, user_id: str | None = None) -> dict:
+    """User token, then the shared server token, then the session file.
+
+    A token the user passed replaces the shared one. A personal server with
+    no token does not borrow the shared secret for its own URL.
+    """
     if user_id and mcp_token_store.configured():
         record = mcp_token_store.load(user_id, server)
         if record:
             return _normalize(record)
     if user_id and mcp_server_store.configured():
-        token = mcp_server_store.token(user_id, server)
-        if token:
-            return _normalize(token)
+        # A personal server with no credential must not borrow the shared one.
+        if mcp_server_store.get(user_id, server):
+            return _empty_record()
+    if mcp_token_store.configured():
+        shared = mcp_token_store.load_shared(server)
+        if shared:
+            return _normalize(shared)
     path = _path(session_id, server)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))

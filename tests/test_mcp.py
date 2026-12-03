@@ -193,7 +193,7 @@ class DisplayNameTests(unittest.TestCase):
 
 
 class SharedServerTests(unittest.TestCase):
-    """`shared: true` is how a server reaches every user without a token."""
+    """The file catalog is shared. A passed list is the only set that attaches."""
 
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory()
@@ -201,36 +201,35 @@ class SharedServerTests(unittest.TestCase):
         root = Path(self._dir.name)
         config = root / "mcp.json"
         config.write_text(json.dumps({
-            "all_sessions": False,
             "servers": {
-                "common": {"command": "true", "shared": True},
+                "common": {"command": "true", "url": "http://shared.test/mcp"},
                 "private": {"command": "true"},
-                "off": {"command": "true", "shared": True, "enabled": False},
+                "off": {"command": "true", "enabled": False},
             },
         }), encoding="utf-8")
         self._config = patch("agent.mcp.CONFIG_PATH", config)
         self._config.start()
         self.addCleanup(self._config.stop)
 
-    def _names(self, selected):
+    def _names(self, selected, user_id=None):
         from agent.mcp import _selected
-        return [name for name, _ in _selected(None, selected)]
+        return [name for name, _ in _selected(user_id, selected)]
 
-    def test_shared_server_attaches_outside_the_session_list(self):
-        self.assertEqual(self._names(["private"]), ["common", "private"])
+    def test_passed_list_excludes_every_unnamed_server(self):
+        self.assertEqual(self._names(["private"]), ["private"])
 
-    def test_empty_session_list_keeps_only_shared(self):
-        self.assertEqual(self._names([]), ["common"])
+    def test_empty_list_excludes_the_shared_catalog(self):
+        self.assertEqual(self._names([]), [])
 
-    def test_none_attaches_every_enabled_server(self):
+    def test_omitted_list_keeps_every_enabled_shared_server(self):
         self.assertEqual(self._names(None), ["common", "private"])
 
-    def test_disabled_server_is_skipped_even_when_shared(self):
+    def test_disabled_shared_server_is_skipped(self):
         self.assertNotIn("off", self._names(None))
 
 
 class RegistryTests(unittest.TestCase):
-    """A user's own registry replaces the file-backed config."""
+    """A user's servers join the shared catalog and replace the same name."""
 
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory()
@@ -244,6 +243,15 @@ class RegistryTests(unittest.TestCase):
     def _server(self, name="tracker", url="http://registry.test/mcp", enabled=True):
         return {"name": name, "url": url, "token": "secret", "enabled": enabled}
 
+    def _shared_catalog(self):
+        path = Path(self._dir.name) / "mcp.json"
+        path.write_text(json.dumps({"servers": {
+            "common": {"command": "true", "url": "http://shared.test/mcp"},
+            "private": {"command": "true"},
+            "off": {"command": "true", "enabled": False},
+        }}), encoding="utf-8")
+        return patch("agent.mcp.CONFIG_PATH", path)
+
     def test_registry_overrides_the_default_server(self):
         from agent.mcp import load_config
 
@@ -252,6 +260,71 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(config["tracker"].url, "http://registry.test/mcp")
         self.assertTrue(config["tracker"].enabled)
         self.assertEqual(config["tracker"].type, "remote")
+        self.assertEqual(config["tracker"].origin, "user")
+        self.assertFalse(config["tracker"].overrides_shared)
+
+    def test_personal_server_keeps_the_rest_of_the_shared_catalog(self):
+        from agent.mcp import catalog, load_config
+
+        with self._shared_catalog(), patch(
+            "agent.mcp.mcp_server_store.load", return_value=[self._server()],
+        ):
+            config = load_config("user-1")
+            listed = catalog("user-1")
+        self.assertEqual(config["common"].origin, "shared")
+        self.assertEqual(config["tracker"].origin, "user")
+        self.assertEqual(
+            [(row["name"], row["origin"]) for row in listed],
+            [("common", "shared"), ("private", "shared"), ("tracker", "user")],
+        )
+
+    def test_personal_server_replaces_a_shared_name(self):
+        from agent.mcp import load_config
+
+        with self._shared_catalog(), patch(
+            "agent.mcp.mcp_server_store.load",
+            return_value=[self._server(name="common", url="http://user.test/mcp")],
+        ):
+            config = load_config("user-1")
+        self.assertEqual(config["common"].url, "http://user.test/mcp")
+        self.assertEqual(config["common"].origin, "user")
+        self.assertTrue(config["common"].overrides_shared)
+        self.assertIn("private", config)
+
+    def test_disabled_personal_server_hides_the_shared_name(self):
+        from agent.mcp import _selected
+
+        with self._shared_catalog(), patch(
+            "agent.mcp.mcp_server_store.load",
+            return_value=[self._server(name="common", enabled=False)],
+        ):
+            chosen = _selected("user-1", None)
+        self.assertEqual([name for name, _ in chosen], ["private"])
+
+    def test_shared_database_server_joins_the_catalog_without_its_token(self):
+        from agent.mcp import load_config
+
+        shared = {
+            "name": "hub",
+            "url": "http://hub.test/mcp",
+            "token": "shared-secret",
+            "enabled": True,
+        }
+        with patch("agent.mcp.mcp_server_store.load_shared", return_value=[shared]):
+            config = load_config(None)
+        self.assertEqual(config["hub"].origin, "shared")
+        self.assertEqual(config["hub"].url, "http://hub.test/mcp")
+        self.assertNotIn("shared-secret", json.dumps(config["hub"].model_dump()))
+
+    def test_list_excludes_shared_servers_the_user_did_not_name(self):
+        from agent.mcp import _selected
+
+        with self._shared_catalog(), patch(
+            "agent.mcp.mcp_server_store.load", return_value=[self._server()],
+        ):
+            chosen = _selected("user-1", ["common"])
+        self.assertEqual([name for name, _ in chosen], ["common"])
+        self.assertEqual(chosen[0][1]["origin"], "shared")
 
     def test_registry_is_not_used_without_a_user(self):
         from agent.mcp import load_config

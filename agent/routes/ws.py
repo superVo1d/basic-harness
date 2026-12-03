@@ -216,10 +216,17 @@ def _deliver_oauth(session_id: str, payload: WsOauthMessage) -> None:
 async def _start_turn(
     live: Live, session, text: str, payload: WsTurnMessage,
 ) -> None:
-    live.generation += 1
-    generation = live.generation
     previous = live.task
     active = TURNS.start(session.id)
+    if active is None:
+        await _publish_live(
+            live, "error",
+            {"message": "Too many turns are running", "code": "turns_full"},
+            remember=False,
+        )
+        return
+    live.generation += 1
+    generation = live.generation
     if previous is not None and not previous.done():
         if live.cancel is not None:
             live.cancel.set()

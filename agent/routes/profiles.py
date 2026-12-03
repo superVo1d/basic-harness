@@ -28,26 +28,27 @@ def register(app: web.Application) -> None:
 
 async def resources(user_id: str | None) -> dict:
     servers, catalog = await asyncio.gather(
-        asyncio.to_thread(mcp._selected, user_id, None, strict=True),
+        asyncio.to_thread(mcp.catalog, user_id),
         asyncio.to_thread(skills.profile_catalog, user_id),
     )
-    return {"mcp": sorted(name for name, _ in servers), "skills": catalog}
+    return {"mcp": servers, "skills": catalog}
 
 
 async def preview(config: dict, user_id: str | None) -> dict:
     available = await resources(user_id)
+    known_mcp = {row["name"]: row for row in available["mcp"]}
     known_skills = {(row["name"], row["origin"]) for row in available["skills"]}
     return {
         "profile": config,
         "available": {
-            "mcp": [name for name in config["mcp"] if name in available["mcp"]],
+            "mcp": [known_mcp[name] for name in config["mcp"] if name in known_mcp],
             "skills": [
                 row for row in available["skills"]
                 if {"name": row["name"], "origin": row["origin"]} in config["skills"]
             ],
         },
         "missing": {
-            "mcp": [name for name in config["mcp"] if name not in available["mcp"]],
+            "mcp": [name for name in config["mcp"] if name not in known_mcp],
             "skills": [
                 ref for ref in config["skills"] if (ref["name"], ref["origin"]) not in known_skills
             ],

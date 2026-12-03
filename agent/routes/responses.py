@@ -51,6 +51,8 @@ async def handle_responses(request: web.Request) -> web.Response:
         return error("Session not found", 404, code="session_not_found")
     model = parsed.model or "agent"
     active = TURNS.start(session.id)
+    if active is None:
+        return error("Too many turns are running", 429, code="turns_full")
     try:
         async with lock(session.id):
             if active.cancel.is_set():

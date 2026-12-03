@@ -47,6 +47,34 @@ class TurnRegistryTests(unittest.TestCase):
         self.assertTrue(registry.wait("s", 1))
         self.assertFalse(registry.active("s"))
 
+    def test_a_full_registry_refuses_a_new_session_and_still_replaces_its_own(self):
+        registry = TurnRegistry(max_turns=1, max_children=1)
+        first = registry.start("a")
+        self.assertIsNone(registry.start("b"))
+        replacement = registry.start("a")
+        self.assertIsNotNone(replacement)
+        self.assertTrue(first.cancel.is_set())
+
+    def test_child_cap_leaves_room_for_a_parent(self):
+        registry = TurnRegistry(max_turns=4, max_children=1)
+        self.assertIsNotNone(registry.start("parent"))
+        self.assertIsNotNone(registry.start("child", child=True))
+        self.assertIsNone(registry.start("another-child", child=True))
+        self.assertIsNotNone(registry.start("second-parent"))
+
+    def test_claim_reports_a_full_process(self):
+        registry = TurnRegistry(max_turns=1, max_children=1)
+        registry.start("busy")
+        turn, claimed = registry.claim("other", threading.Event())
+        self.assertIsNone(turn)
+        self.assertFalse(claimed)
+
+    def test_finishing_a_turn_frees_a_slot(self):
+        registry = TurnRegistry(max_turns=1, max_children=1)
+        turn = registry.start("busy")
+        registry.finish(turn)
+        self.assertIsNotNone(registry.start("next"))
+
     def test_stream_agent_uses_the_registered_cancel(self):
         from unittest.mock import patch
 

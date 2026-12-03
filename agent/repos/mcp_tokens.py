@@ -28,7 +28,7 @@ async def save(user_id: str, server: str, token: str) -> McpToken:
             """
             INSERT INTO mcp_tokens (id, user_id, server, ciphertext)
             VALUES (%s, %s, %s, %s)
-            ON CONFLICT (user_id, server)
+            ON CONFLICT (user_id, server) WHERE user_id IS NOT NULL
             DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = now()
             RETURNING *
             """,

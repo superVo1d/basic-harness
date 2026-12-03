@@ -25,7 +25,7 @@ from agent.goal import apply_turn_goal
 from agent.session import Session, latest_session_id
 from agent.loop import stream_agent
 from agent.logging_setup import configure_logging
-from agent.turns import TURNS
+from agent.turns import TURNS, TurnCapacity
 
 
 _RULE_WIDTH = 40
@@ -341,6 +341,8 @@ class _TurnWorker:
     def __init__(self, session: Session):
         self.session = session
         self.turn = TURNS.start(session.id)
+        if self.turn is None:
+            raise TurnCapacity()
         self.thread = threading.Thread(
             target=self._run,
             name=f"cli-turn-{session.id}",
@@ -413,8 +415,12 @@ async def _repl(session: Session) -> None:
             _note('interrupting the running turn…')
             await asyncio.to_thread(worker.join)
         session.track()
+        try:
+            worker = _TurnWorker(session)
+        except TurnCapacity:
+            _note('too many turns are running')
+            return False
         session.add({'role': 'user', 'content': stored})
-        worker = _TurnWorker(session)
         worker.start()
         if not sys.stdin.isatty():
             # Piped input stays sequential: each line waits for its turn.

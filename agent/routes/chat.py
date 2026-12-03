@@ -46,6 +46,8 @@ async def handle_chat(request: web.Request) -> web.Response:
     if parsed is None:
         return error("input is required", 400)
     active = TURNS.start(session.id)
+    if active is None:
+        return error("Too many turns are running", 429, code="turns_full")
     try:
         async with lock(session.id):
             if active.cancel.is_set():
@@ -84,6 +86,8 @@ async def handle_chat_stream(request: web.Request) -> web.Response:
     if parsed is None:
         return error("input is required", 400)
     active = TURNS.start(session.id)
+    if active is None:
+        return error("Too many turns are running", 429, code="turns_full")
     response = stream_response(request, {"X-Session-Id": session.id})
     await response.prepare(request)
     try:

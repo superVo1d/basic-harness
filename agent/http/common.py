@@ -29,8 +29,8 @@ CORS = {
 _LOCKS: dict[str, asyncio.Lock] = {}
 LIVE_TRANSCRIPTS: dict[tuple[str | None, str], object] = {}
 
-# Tool workers inherit the loop that owns the server's async connections.
-_child_workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="subagent")
+# Subagent turns inherit the loop that owns the server's async connections.
+_child_workers: ThreadPoolExecutor | None = None
 turn_event_loop: ContextVar[asyncio.AbstractEventLoop | None] = ContextVar(
     "turn_event_loop", default=None,
 )
@@ -47,6 +47,19 @@ def lock(session_id: str) -> asyncio.Lock:
 
 def clear_locks() -> None:
     _LOCKS.clear()
+
+
+def child_workers() -> ThreadPoolExecutor:
+    """Pool for subagent turns. Its size is the subagent cap."""
+    global _child_workers
+    if _child_workers is None:
+        from agent.config import Settings
+
+        _child_workers = ThreadPoolExecutor(
+            max_workers=Settings().max_subagent_workers,
+            thread_name_prefix="subagent",
+        )
+    return _child_workers
 
 
 def error(
@@ -154,7 +167,7 @@ async def events(session, cancel=None):
     LIVE_TRANSCRIPTS[key] = session
     if session.role == "subagent":
         # Parents may occupy all default executor workers while awaiting children.
-        worker = loop.run_in_executor(_child_workers, copy_context().run, produce)
+        worker = loop.run_in_executor(child_workers(), copy_context().run, produce)
     else:
         worker = asyncio.create_task(asyncio.to_thread(produce))
     saved = False

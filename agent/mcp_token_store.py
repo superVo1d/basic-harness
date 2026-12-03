@@ -2,8 +2,8 @@
 
 The MCP clients run outside the event loop. This module keeps their token
 lookups and OAuth results in the same ``mcp_tokens`` table the API writes to,
-without borrowing an async connection from the pool. When ``DATABASE_URL`` is
-empty it does nothing and the file-backed per-session store stays in charge.
+through the shared worker pool. When ``DATABASE_URL`` is empty it does
+nothing and the file-backed per-session store stays in charge.
 """
 
 from __future__ import annotations
@@ -12,25 +12,16 @@ import json
 import logging
 import uuid
 
-import psycopg
-from psycopg.rows import dict_row
-
-from agent.config import Settings
 from agent.security import decrypt_mcp_token, encrypt_mcp_token
+from agent.syncdb import configured as db_configured
+from agent.syncdb import connection
 
 
 logger = logging.getLogger(__name__)
 
 
 def configured() -> bool:
-    return bool(Settings().database_url)
-
-
-def _connect():
-    settings = Settings()
-    if not settings.database_url:
-        raise RuntimeError("DATABASE_URL is not configured")
-    return psycopg.connect(settings.database_url, row_factory=dict_row)
+    return db_configured()
 
 
 def load(user_id: str, server: str) -> dict | str | None:
@@ -38,7 +29,7 @@ def load(user_id: str, server: str) -> dict | str | None:
     if not user_id or not configured():
         return None
     try:
-        with _connect() as conn:
+        with connection() as conn:
             row = conn.execute(
                 "SELECT ciphertext FROM mcp_tokens WHERE user_id = %s AND server = %s",
                 (user_id, server),
@@ -47,6 +38,29 @@ def load(user_id: str, server: str) -> dict | str | None:
         logger.warning("mcp token load failed user=%s server=%s: %s",
                        user_id, server, exc)
         return None
+    return _decrypt(row, user_id, server)
+
+
+def load_shared(server: str) -> dict | str | None:
+    """Deployment token for a shared server. Empty when the server has none."""
+    if not server or not configured():
+        return None
+    try:
+        with connection() as conn:
+            row = conn.execute(
+                """
+                SELECT ciphertext FROM mcp_tokens
+                WHERE user_id IS NULL AND server = %s
+                """,
+                (server,),
+            ).fetchone()
+    except Exception as exc:
+        logger.warning("shared mcp token load failed for %s: %s", server, exc)
+        return None
+    return _decrypt(row, None, server)
+
+
+def _decrypt(row: dict | None, user_id: str | None, server: str) -> dict | str | None:
     if not row:
         return None
     try:
@@ -70,17 +84,16 @@ def save(user_id: str, server: str, value: dict | str) -> None:
         value, dict) else str(value)
     ciphertext = encrypt_mcp_token(text)
     try:
-        with _connect() as conn:
+        with connection() as conn:
             conn.execute(
                 """
                 INSERT INTO mcp_tokens (id, user_id, server, ciphertext)
                 VALUES (%s, %s, %s, %s)
-                ON CONFLICT (user_id, server)
+                ON CONFLICT (user_id, server) WHERE user_id IS NOT NULL
                 DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = now()
                 """,
                 (uuid.uuid4().hex, user_id, server, ciphertext),
             )
-            conn.commit()
     except Exception as exc:
         logger.warning("mcp token save failed user=%s server=%s: %s",
                        user_id, server, exc)
@@ -90,12 +103,11 @@ def delete(user_id: str, server: str) -> bool:
     if not user_id or not configured():
         return False
     try:
-        with _connect() as conn:
+        with connection() as conn:
             cursor = conn.execute(
                 "DELETE FROM mcp_tokens WHERE user_id = %s AND server = %s",
                 (user_id, server),
             )
-            conn.commit()
             return cursor.rowcount > 0
     except Exception as exc:
         logger.warning("mcp token delete failed user=%s server=%s: %s",
