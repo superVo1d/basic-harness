@@ -38,8 +38,8 @@ Required files:
 
 
 Set `OPENAI_BASE_URL` in `.env` to the model endpoint reachable from the
-container. If the model needs a credentials-bearing proxy, mount
-`secrets/proxy_url` at `/run/secrets/proxy_url` in your Compose configuration.
+container. Compose mounts `secrets/proxy_url` at `/run/secrets/proxy_url`.
+The app sends model calls through that proxy when `PROXY_URL` is empty.
 
 The application also reads `.env` for non-secret settings. A secret file fills
 a value only when the matching `.env` variable is empty. Keep secrets out of

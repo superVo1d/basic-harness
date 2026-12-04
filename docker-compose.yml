@@ -44,6 +44,7 @@ services:
       DEFAULT_USER_KEY_FILE: /run/secrets/default_user_key
       OPENAI_API_KEY_FILE: /run/secrets/openai_api_key
       TAVILY_API_KEY_FILE: /run/secrets/tavily_api_key
+      PROXY_URL_FILE: /run/secrets/proxy_url
       MCP_HOST_GATEWAY: ${MCP_HOST_GATEWAY:-host.docker.internal}
     secrets:
       - postgres_password
@@ -52,6 +53,7 @@ services:
       - default_user_key
       - openai_api_key
       - tavily_api_key
+      - proxy_url
     networks:
       - default
       - assembly-line-client_default
@@ -114,3 +116,5 @@ secrets:
     file: ./secrets/openai_api_key
   tavily_api_key:
     file: ./secrets/tavily_api_key
+  proxy_url:
+    file: ./secrets/proxy_url
