@@ -28,6 +28,11 @@ PUBLIC_PATHS = frozenset({"/health", "/healthz", "/ready"})
 current_user_id: ContextVar[str | None] = ContextVar("current_user_id", default=None)
 
 
+def _is_public(path: str) -> bool:
+    """Health probes and capability artifact links do not use the API key."""
+    return path in PUBLIC_PATHS or path.startswith("/artifacts/")
+
+
 def bearer(request: web.Request) -> str:
     header = request.headers.get("Authorization", "")
     scheme, _, value = header.partition(" ")
@@ -41,7 +46,7 @@ async def authenticate(request: web.Request, handler):
     if not db.configured():
         request["user"] = None
         return await handler(request)
-    if request.path in PUBLIC_PATHS:
+    if _is_public(request.path):
         return await handler(request)
     settings = Settings()
     user = await users.authenticate(bearer(request))

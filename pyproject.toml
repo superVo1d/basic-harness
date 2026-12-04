@@ -31,6 +31,7 @@ dependencies = [
     # httpx transport extra: the model API may be reachable only over SOCKS.
     "httpx[socks]>=0.28",
     "prompt-toolkit>=3.0.52",
+    "numpy",
     "pillow>=12.0.0",
     "pypdf>=5.0.0",
     "pydantic-settings>=2.16.2",

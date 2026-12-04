@@ -165,6 +165,11 @@ def _call(arguments: dict, deferred: list[dict], session_id: str, cancel=None) -
         ctx["cancel"] = cancel
 
     raw = arguments.get("calls")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            raw = None
     if isinstance(raw, dict):
         raw = [raw]
     if not isinstance(raw, list) or not raw:
@@ -181,7 +186,9 @@ def _call(arguments: dict, deferred: list[dict], session_id: str, cancel=None) -
         if name not in allowed:
             results.append({
                 "name": name,
-                "error": f"{name} is not a deferred tool. Built-in tools are called directly.",
+                "error": (
+                    f"{name} is not in the deferred catalog. Run tool_search."
+                ),
             })
             continue
         args = item.get("arguments") if isinstance(item.get("arguments"), dict) else {}

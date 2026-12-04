@@ -28,6 +28,11 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
             response = await self.client.get("/health")
         self.assertEqual(response.status, 200)
 
+    async def test_artifact_links_skip_the_api_key(self):
+        with patch("agent.db.configured", return_value=True):
+            response = await self.client.get("/artifacts/sess/ab/file.png")
+        self.assertEqual(response.status, 404)
+
     async def test_missing_key_is_rejected(self):
         with patch("agent.db.configured", return_value=True):
             response = await self.client.get("/private")

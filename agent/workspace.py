@@ -40,6 +40,9 @@ def remove_workspace(session_id: str) -> None:
     shutil.rmtree(path, ignore_errors=True)
     if re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
         shutil.rmtree(artifact_root(session_id), ignore_errors=True)
+        shutil.rmtree(
+            BASE_PATH / "data" / "attachment-thumbs" / session_id, ignore_errors=True
+        )
 
 
 def current_session_id() -> str:

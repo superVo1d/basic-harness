@@ -10,7 +10,7 @@ import unittest
 from PIL import Image
 
 import agent.tools  # noqa: F401
-from agent.mcp import adapt_workspace_image
+from agent.mcp import adapt_workspace_image, present_workspace_images
 from agent.registry import call_tool
 from agent.workspace import workspace_path
 
@@ -153,6 +153,65 @@ class WorkspaceImageArgsTests(unittest.TestCase):
         self.assertEqual(args["images"][0]["filename"], "face.jpg")
         data = base64.b64decode(args["images"][0]["image_base64"])
         self.assertEqual(data, (self.root / "face.jpg").read_bytes())
+
+    def test_pasted_base64_is_refused(self):
+        _args, error = adapt_workspace_image(
+            self.session_id, _SCHEMA, {"image_base64": "aaaa", "file_path": "face.jpg"},
+        )
+        self.assertIn("file_path", error)
+        listed, listed_error = adapt_workspace_image(
+            self.session_id,
+            {
+                "inputSchema": {
+                    "properties": {
+                        "file_paths": {"type": "array"},
+                        "images": {
+                            "type": "array",
+                            "items": {"properties": {"image_base64": {"type": "string"}}},
+                        },
+                    }
+                }
+            },
+            {"images": [{"image_base64": "aaaa", "filename": "a.png"}]},
+        )
+        self.assertIn("file_paths", listed_error)
+        self.assertIsNotNone(listed)
+
+
+class PresentedImageSchemaTests(unittest.TestCase):
+    def test_model_sees_a_workspace_path_instead_of_bytes(self):
+        original = {
+            "type": "object",
+            "properties": {
+                "file_paths": {
+                    "type": "array",
+                    "description": "Paths on this MCP server's disk only.",
+                },
+                "images": {
+                    "type": "array",
+                    "items": {
+                        "properties": {
+                            "image_base64": {"type": "string"},
+                            "filename": {"type": "string"},
+                        },
+                        "required": ["image_base64"],
+                    },
+                },
+            },
+        }
+        description = (
+            "Add reference images. "
+            "A client workspace file is not on that disk: send it in images as image_base64. "
+            "urls go to add-by-url."
+        )
+        text, shown = present_workspace_images(description, original)
+        self.assertIn("image_base64", original["properties"]["images"]["items"]["properties"])
+        self.assertNotIn("images", shown["properties"])
+        self.assertNotIn("image_base64", json.dumps(shown))
+        self.assertIn("attachments/shot.png", shown["properties"]["file_paths"]["description"])
+        self.assertIn("file_paths", text)
+        self.assertNotIn("send it in images as image_base64", text)
+        self.assertIn("Do not put image_base64", text)
 
 
 class TodoSessionTests(unittest.TestCase):

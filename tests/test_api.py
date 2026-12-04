@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import mimetypes
+from hashlib import sha256
 from pathlib import Path
 import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import patch
+from urllib.parse import quote
 
 from aiohttp.test_utils import TestClient, TestServer
 
+from agent import artifacts as artifact_store
 from agent.app import create_app
 from agent.http.common import clear_locks
 from agent.inference import ModelResponse
@@ -109,6 +113,12 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 "publish_artifact", {"path": source.name}, context
             ))
             source.write_text("edited draft")
+            expected_url = (
+                f"/artifacts/publisher/{published['id']}/"
+                f"{quote(source.name, safe='')}"
+            )
+            self.assertEqual(published["download_url"], expected_url)
+            self.assertNotIn("/api/v1/", published["download_url"])
             base = "/api/v1/sessions/publisher/artifacts"
             response = await self.client.get(base)
             self.assertEqual((await response.json())["data"], [
@@ -117,12 +127,21 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
 
             response = await self.client.get(published["download_url"])
             self.assertEqual(response.status, 200)
-            self.assertEqual(await response.text(), "published bytes")
+            self.assertEqual(await response.read(), b"published bytes")
+            guessed = mimetypes.guess_type(source.name)[0] or "application/octet-stream"
+            self.assertEqual(response.headers["Content-Type"], guessed)
+            self.assertTrue(
+                response.headers["Content-Disposition"].startswith("inline")
+            )
+            self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+            api = await self.client.get(f"{base}/{published['id']}")
+            self.assertEqual(api.status, 200)
+            self.assertEqual(await api.read(), b"published bytes")
             self.assertEqual(
-                response.headers["Content-Type"], "application/octet-stream"
+                api.headers["Content-Type"], "application/octet-stream"
             )
             self.assertTrue(
-                response.headers["Content-Disposition"].startswith("attachment")
+                api.headers["Content-Disposition"].startswith("attachment")
             )
             response = await self.client.get(
                 f"/api/v1/sessions/other/artifacts/{published['id']}"
@@ -130,6 +149,53 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 404)
             await self.client.delete("/api/v1/sessions/publisher")
             self.assertFalse((root / "data/artifacts/publisher").exists())
+
+    async def test_public_artifact_url_serves_an_image_without_auth(self):
+        root = Path(self._dir.name)
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        with patch("agent.workspace.BASE_PATH", root):
+            for session_id in ("publisher", "other"):
+                response = await self.client.post(
+                    "/api/v1/sessions", json={"id": session_id}
+                )
+                self.assertEqual(response.status, 201)
+            workspace = workspace_path("publisher")
+            (workspace / "shot.png").write_bytes(png)
+            published = json.loads(call_tool(
+                "publish_artifact",
+                {"path": "shot.png"},
+                {"session_id": "publisher", "user_id": "alice"},
+            ))
+            owner = sha256(b"alice").hexdigest()
+            stored = (
+                root / "data" / "artifacts" / "publisher"
+                / owner / published["id"] / "shot.png"
+            )
+            self.assertTrue(stored.is_file())
+            self.assertNotIn(owner, published["download_url"])
+            self.assertNotIn("alice", published["download_url"])
+            self.assertTrue(
+                published["download_url"].endswith(f"/{published['id']}/shot.png")
+            )
+
+            response = await self.client.get(published["download_url"])
+            self.assertEqual(response.status, 200)
+            self.assertIsNone(response.request_info.headers.get("Authorization"))
+            self.assertEqual(await response.read(), png)
+            self.assertEqual(response.headers["Content-Type"], "image/png")
+            self.assertTrue(
+                response.headers["Content-Disposition"].startswith("inline")
+            )
+            self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+
+            mismatch = published["download_url"].rsplit("/", 1)[0] + "/other.png"
+            self.assertEqual((await self.client.get(mismatch)).status, 404)
+            bad_id = f"/artifacts/publisher/{'z' * 32}/shot.png"
+            self.assertEqual((await self.client.get(bad_id)).status, 404)
+            other = await self.client.get(
+                f"/api/v1/sessions/other/artifacts/{published['id']}"
+            )
+            self.assertEqual(other.status, 404)
 
     async def test_ready_reports_sandbox_backend(self):
         from agent.sandbox import available as sandbox_available
@@ -857,6 +923,25 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(names[-1], "response.completed")
         self.assertEqual(events[-1][1]["status"], "completed")
         self.assertEqual(events[-1][1]["output"][-1]["content"][0]["text"], "streamed")
+
+
+class ArtifactUrlTests(unittest.TestCase):
+    def test_public_url_prefixes_the_configured_base(self):
+        with patch("agent.artifacts.Settings") as settings:
+            settings.return_value.artifact_base_url = "https://files.example/hub/"
+            url = artifact_store._download_url("box", "ab" * 16, "my file.png")
+        self.assertEqual(
+            url,
+            "https://files.example/hub/artifacts/box/"
+            + ("ab" * 16)
+            + "/my%20file.png",
+        )
+
+    def test_blank_base_stays_root_relative(self):
+        with patch("agent.artifacts.Settings") as settings:
+            settings.return_value.artifact_base_url = "  "
+            url = artifact_store._download_url("box", "cd" * 16, "a.png")
+        self.assertEqual(url, "/artifacts/box/" + ("cd" * 16) + "/a.png")
 
 
 class CancelTests(unittest.TestCase):

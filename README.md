@@ -124,13 +124,20 @@ Limits: `ATTACHMENT_MAX_BYTES` (25 MiB per file) and `ATTACHMENT_MAX_FILES`
 
 The agent can call `publish_artifact` with the relative path of a finished
 workspace file. The tool takes a snapshot and returns its ID, name, size, and
-download URL. Later edits to the workspace file leave the snapshot intact.
+a public `download_url`. Later edits to the workspace file leave the snapshot
+intact. The user-facing answer shares that `download_url` only.
 
-- `GET /api/v1/sessions/{session_id}/artifacts` lists published files.
+- `GET /artifacts/{session_id}/{artifact_id}/{filename}` opens the snapshot
+  with no API key. The artifact id is 32 hex characters and the filename must
+  match the stored name. Images (png, jpeg, gif, webp) are shown inline;
+  other files download as attachments.
+- Set `ARTIFACT_BASE_URL` to prefix that path with a public origin (a trailing
+  slash is removed). When it is empty, `download_url` stays root-relative.
+- `GET /api/v1/sessions/{session_id}/artifacts` lists published files for the
+  session owner.
 - `GET /api/v1/sessions/{session_id}/artifacts/{artifact_id}` downloads a file
-  as an attachment. Both endpoints use the session's access rules.
-- CLI users can open the `local_path` returned by the tool. Deleting the
-  session removes its published files.
+  as an attachment. Both API endpoints use the session's access rules.
+- Deleting the session removes its published files.
 
 ### Code execution
 

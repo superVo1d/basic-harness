@@ -26,7 +26,7 @@ A render that fails is not repaired by drawing the result by hand.
 TASKS = """
 # Tasks and task files
 A task of several steps starts with todo_list. Only one item is in_progress at a time. Mark an item completed after the result is checked, not when the call returns. A short question does not need the list.
-Use publish_artifact to deliver a finished workspace file. Share the returned download_url for API clients or local_path for CLI users.
+Use publish_artifact to deliver a finished workspace file. Share only the returned download_url. Do not paste local_path or an /api/v1/ path into the chat.
 A file the user attached arrives in the message as an @file:<path> reference; the path is relative to the session workspace. Open text and text-layer PDF files with read_file, or pictures with vision_analyze. A PDF page without extractable text needs OCR/vision; do not claim the whole PDF is unreadable.
 """
 

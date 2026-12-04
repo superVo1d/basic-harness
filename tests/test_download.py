@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64
+import errno
 import json
+import os
+import ssl
+import urllib.error
 from io import BytesIO
 from pathlib import Path
 import tempfile
@@ -13,7 +17,7 @@ import unittest
 from unittest.mock import patch
 
 from agent.registry import call_tool
-from agent.tools.files import download_file
+from agent.tools.files import download_file, host_visible_url
 from agent.tools.vision_analyze import _VISION_EDGE, _data_url, _fit_vision, _local_bytes
 from agent.workspace import set_current_session, workspace_path
 from PIL import Image
@@ -54,6 +58,9 @@ class DownloadTests(unittest.TestCase):
         patcher = patch("agent.workspace.BASE_PATH", Path(self._dir.name))
         patcher.start()
         self.addCleanup(patcher.stop)
+        gateway = patch.dict(os.environ, {"MCP_HOST_GATEWAY": ""})
+        gateway.start()
+        self.addCleanup(gateway.stop)
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Images)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -157,3 +164,211 @@ class VisionResizeTests(unittest.TestCase):
         self.assertEqual(_fit_vision(original), original)
         payload = _data_url(original).split(",", 1)[1]
         self.assertEqual(base64.b64decode(payload), original)
+
+
+class _Chunks:
+    def __init__(self, data: bytes):
+        self._data = data
+
+    def read(self, size):
+        if not self._data:
+            return b""
+        chunk = self._data[:size]
+        self._data = self._data[size:]
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class _Opener:
+    def __init__(self, steps):
+        self.steps = list(steps)
+        self.urls = []
+
+    def open(self, request, timeout=None):
+        self.urls.append(request.full_url)
+        step = self.steps.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        return _Chunks(step)
+
+
+class HostVisibleUrlTests(unittest.TestCase):
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dir.cleanup)
+        patcher = patch("agent.workspace.BASE_PATH", Path(self._dir.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _gateway(self, value: str):
+        settings = patch("agent.tools.files.Settings")
+        started = settings.start()
+        self.addCleanup(settings.stop)
+        started.return_value.mcp_host_gateway = value
+
+    def test_gateway_replaces_container_hosts(self):
+        self._gateway("gateway.internal")
+        cases = {
+            "https://host.docker.internal:8443/static/a.png?x=1":
+                "https://gateway.internal:8443/static/a.png?x=1",
+            "http://127.0.0.1/img.png": "http://gateway.internal/img.png",
+            "https://localhost/a": "https://gateway.internal/a",
+            "http://[::1]:9/a?b=2": "http://gateway.internal:9/a?b=2",
+            "https://user:pass@localhost:8443/a/b?x=1#frag":
+                "https://user:pass@gateway.internal:8443/a/b?x=1#frag",
+            "https://example.com/a": "https://example.com/a",
+        }
+        for source, expected in cases.items():
+            self.assertEqual(host_visible_url(source), expected, source)
+
+    def test_empty_gateway_leaves_the_url(self):
+        self._gateway("  ")
+        url = "https://127.0.0.1/a"
+        self.assertEqual(host_visible_url(url), url)
+
+    def test_https_refused_retries_http_once(self):
+        self._gateway("gateway.internal")
+        refused = urllib.error.URLError(
+            ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+        )
+        opener = _Opener([refused, PNG])
+        with patch(
+            "agent.tools.files.urllib.request.build_opener", return_value=opener
+        ):
+            saved = json.loads(download_file(
+                {"session_id": "pics"},
+                "https://host.docker.internal/static/a.png?x=1",
+                "images/ref.png",
+            ))
+        self.assertEqual(opener.urls, [
+            "https://gateway.internal/static/a.png?x=1",
+            "http://gateway.internal/static/a.png?x=1",
+        ])
+        self.assertEqual(saved["media_type"], "image/png")
+
+    def test_other_fetch_errors_are_not_retried(self):
+        self._gateway("")
+        tls = urllib.error.URLError(ssl.SSLCertVerificationError(1, "self signed"))
+        timeout = urllib.error.URLError(TimeoutError("timed out"))
+        missing = urllib.error.HTTPError(
+            "https://example.com/a.png", 404, "missing", None, None
+        )
+        linux_refused = urllib.error.URLError(OSError(111, "Connection refused"))
+        for failure, retried in (
+            (tls, False),
+            (timeout, False),
+            (missing, False),
+            (linux_refused, True),
+        ):
+            opener = _Opener([failure, PNG])
+            with patch(
+                "agent.tools.files.urllib.request.build_opener", return_value=opener
+            ):
+                payload = json.loads(download_file(
+                    {"session_id": "pics"},
+                    "https://example.com/a.png",
+                    "images/ref.png",
+                ))
+            if retried:
+                self.assertEqual(opener.urls, [
+                    "https://example.com/a.png",
+                    "http://example.com/a.png",
+                ])
+                self.assertEqual(payload.get("media_type"), "image/png")
+            else:
+                self.assertEqual(opener.urls, ["https://example.com/a.png"])
+                self.assertIn("error", payload)
+
+
+class _Remote:
+    def __init__(self, status: int, body: bytes):
+        self.status = status
+        self.content = self
+        self._body = body
+
+    async def read(self, size):
+        return self._body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _Session:
+    def __init__(self, steps):
+        self.steps = list(steps)
+        self.urls = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def get(self, url):
+        self.urls.append(url)
+        step = self.steps.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+
+class VisionFetchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_https_refused_retries_http(self):
+        from aiohttp import ClientConnectorError
+
+        from agent.tools.vision_analyze import _remote_bytes
+
+        class _Key:
+            host = "gateway.internal"
+            port = 443
+            ssl = True
+
+        refused = ClientConnectorError(
+            _Key(), ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+        )
+        session = _Session([refused, _Remote(200, PNG)])
+        with patch("agent.tools.files.Settings") as settings, patch(
+            "agent.tools.vision_analyze.aiohttp.ClientSession",
+            lambda *args, **kwargs: session,
+        ):
+            settings.return_value.mcp_host_gateway = "gateway.internal"
+            data = await _remote_bytes(
+                "https://host.docker.internal/static/a.png?x=1"
+            )
+        self.assertEqual(data, PNG)
+        self.assertEqual(session.urls, [
+            "https://gateway.internal/static/a.png?x=1",
+            "http://gateway.internal/static/a.png?x=1",
+        ])
+
+    async def test_http_status_and_tls_are_not_retried(self):
+        from agent.tools.vision_analyze import _remote_bytes
+
+        session = _Session([_Remote(404, b"no")])
+        with patch("agent.tools.files.Settings") as settings, patch(
+            "agent.tools.vision_analyze.aiohttp.ClientSession",
+            lambda *args, **kwargs: session,
+        ):
+            settings.return_value.mcp_host_gateway = ""
+            with self.assertRaises(ValueError):
+                await _remote_bytes("https://cdn.example/a.png")
+        self.assertEqual(session.urls, ["https://cdn.example/a.png"])
+
+        tls = ssl.SSLCertVerificationError(1, "self signed")
+        session = _Session([tls, _Remote(200, PNG)])
+        with patch("agent.tools.files.Settings") as settings, patch(
+            "agent.tools.vision_analyze.aiohttp.ClientSession",
+            lambda *args, **kwargs: session,
+        ):
+            settings.return_value.mcp_host_gateway = ""
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                await _remote_bytes("https://cdn.example/a.png")
+        self.assertEqual(session.urls, ["https://cdn.example/a.png"])

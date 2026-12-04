@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from io import BytesIO
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from aiohttp import FormData
+from PIL import Image
 from aiohttp.test_utils import TestClient, TestServer
 
 from agent import attachments
@@ -59,6 +61,16 @@ class AttachmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._stored("s1", "evil-name.txt").read_bytes(), b"a")
         self.assertEqual(self._stored("s1", "evil-name-2.txt").read_bytes(), b"b")
 
+    async def test_cyrillic_letters_stay_in_the_stored_name(self):
+        resp = await self.client.post(
+            "/api/v1/sessions/s1/attachments",
+            data=_form("билет 1299.png", b"img", content_type="image/png"),
+        )
+        body = await resp.json()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(body["refs"], ["@file:attachments/билет-1299.png"])
+        self.assertEqual(self._stored("s1", "билет-1299.png").read_bytes(), b"img")
+
     async def test_bad_session_id_is_rejected(self):
         resp = await self.client.post(
             "/api/v1/sessions/bad.id/attachments", data=_form("a.txt", b"x"),
@@ -85,6 +97,30 @@ class AttachmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(denied.status, 401)
         self.assertEqual(allowed.status, 200)
 
+    async def test_image_thumb_is_a_small_jpeg_and_a_stray_name_is_missing(self):
+        buffer = BytesIO()
+        Image.new("RGB", (400, 200), (10, 20, 30)).save(buffer, format="PNG")
+        uploaded = await self.client.post(
+            "/api/v1/sessions/pics/attachments",
+            data=_form("palm.png", buffer.getvalue(), content_type="image/png"),
+        )
+        self.assertEqual(uploaded.status, 200)
+        thumb = await self.client.get(
+            "/api/v1/sessions/pics/attachments/palm.png?thumb=1",
+        )
+        body = await thumb.read()
+        self.assertEqual(thumb.status, 200)
+        self.assertEqual(thumb.headers["Content-Type"], "image/jpeg")
+        self.assertTrue(body.startswith(b"\xff\xd8"))
+        with Image.open(BytesIO(body)) as image:
+            self.assertLessEqual(max(image.size), 256)
+        original = await self.client.get("/api/v1/sessions/pics/attachments/palm.png")
+        self.assertEqual(original.headers["Content-Type"], "image/png")
+        missing = await self.client.get("/api/v1/sessions/pics/attachments/..")
+        self.assertEqual(missing.status, 404)
+        hidden = await self.client.get("/api/v1/sessions/pics/attachments/.thumbs")
+        self.assertEqual(hidden.status, 404)
+
 
 class WorkspaceCleanupTests(unittest.TestCase):
     def test_delete_session_removes_the_workspace(self):
@@ -100,6 +136,10 @@ class WorkspaceCleanupTests(unittest.TestCase):
                     "wipe" / "attachments" / "keep.txt"
                 leftover.parent.mkdir(parents=True)
                 leftover.write_text("x", encoding="utf-8")
+                thumb = Path(tmp) / "data" / "attachment-thumbs" / "wipe" / "keep.txt.jpg"
+                thumb.parent.mkdir(parents=True)
+                thumb.write_bytes(b"jpeg")
 
                 self.assertTrue(delete_session("wipe"))
                 self.assertFalse(leftover.exists())
+                self.assertFalse(thumb.exists())

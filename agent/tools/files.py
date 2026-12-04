@@ -8,12 +8,14 @@ from pathlib import Path
 
 from pypdf import PdfReader
 
+from agent.config import Settings
 from agent.registry import tool
 from agent.workspace import workspace_path
 
 MAX_MATCH_LINE = 300
 _MAX_READ_LINES = 2000
 _MAX_READ_CHARS = 100_000
+_MAX_LINE = 2000
 _MAX_IMAGE = 15 * 1024 * 1024
 _IMAGE_EXT = {
     ".png": "image/png",
@@ -38,6 +40,8 @@ READ_FILE_SCHEMA = {
         "Each line is 'LINE|CONTENT', numbered from 1. "
         "offset is the first line. limit is how many lines (max 2000). "
         "A long page stops near 100000 characters and returns next_offset. "
+        "A single line longer than 2000 characters is cut and marked truncated; "
+        "the rest of that line is not returned. "
         "Call again with that offset to continue. "
         "When next_offset is absent, the read reached the end of the file."
     ),
@@ -82,14 +86,67 @@ def _resolve(session_id: str, rel: str) -> Path | None:
     return target
 
 
-# Hosts a container-only service advertises: the agent must re-point them at a
-# reachable address.
+# Hosts that only resolve inside a container or on the loopback interface.
+# When Settings.mcp_host_gateway is set, rewrite them to that host.
 _CONTAINER_HOSTS = frozenset({"host.docker.internal", "localhost", "127.0.0.1", "::1"})
 
 
 def host_visible_url(url: str) -> str:
-    """Return the URL unchanged."""
-    return url
+    """Rewrite a container-only host to the configured gateway.
+
+    Scheme, port, path, and query stay. An empty gateway leaves the URL as it is.
+    """
+    gateway = (Settings().mcp_host_gateway or "").strip()
+    if not gateway:
+        return url
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if host not in _CONTAINER_HOSTS:
+        return url
+    netloc = parts.netloc
+    at = netloc.rfind("@")
+    userinfo = netloc[: at + 1] if at != -1 else ""
+    port = f":{parts.port}" if parts.port is not None else ""
+    return urllib.parse.urlunsplit((
+        parts.scheme,
+        f"{userinfo}{gateway}{port}",
+        parts.path,
+        parts.query,
+        parts.fragment,
+    ))
+
+
+def _http_fallback(url: str) -> str | None:
+    """Same URL over http, or None when it is not https."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() != "https":
+        return None
+    return urllib.parse.urlunsplit(
+        ("http", parts.netloc, parts.path, parts.query, parts.fragment)
+    )
+
+
+def _connection_refused(exc: BaseException) -> bool:
+    """True for connection refused, including errno 111 and library wrappers."""
+    pending = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, ConnectionRefusedError):
+            return True
+        if isinstance(current, OSError) and current.errno == 111:
+            return True
+        for nested in (
+            getattr(current, "os_error", None),
+            getattr(current, "reason", None),
+            current.__cause__,
+        ):
+            if isinstance(nested, BaseException):
+                pending.append(nested)
+    return False
 
 
 def _page_size(offset: int, limit: int) -> tuple[int, int]:
@@ -159,7 +216,14 @@ def read_file(ctx: dict, path: str, offset: int = 1, limit: int = 2000) -> str:
             "hint": f"offset {offset} is past the end ({total} lines).",
         }, ensure_ascii=False)
     page = lines[offset - 1:offset - 1 + limit]
-    numbered = "\n".join(f"{offset + i}|{line}" for i, line in enumerate(page))
+    clipped = False
+    shown = []
+    for index, line in enumerate(page):
+        if len(line) > _MAX_LINE:
+            line = f"{line[:_MAX_LINE]} …[line truncated]"
+            clipped = True
+        shown.append(f"{offset + index}|{line}")
+    numbered = "\n".join(shown)
     content, kept = _fit_chars(numbered, _MAX_READ_CHARS)
     end = offset + kept - 1
     payload = {
@@ -176,6 +240,12 @@ def read_file(ctx: dict, path: str, offset: int = 1, limit: int = 2000) -> str:
         )
         if len(content) >= _MAX_READ_CHARS or kept < len(page):
             payload["truncated"] = True
+    if clipped:
+        payload["truncated"] = True
+        payload.setdefault(
+            "hint",
+            "A line was truncated. The rest of that line is not returned.",
+        )
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -261,7 +331,7 @@ DOWNLOAD_FILE_SCHEMA = {
         "If the bytes are a different image type, the file is saved with the matching extension. "
         "Returns the saved path. Use vision_analyze on that path to look at the image. "
         "The saved file is a workspace draft, not a delivered result. "
-        "A container-only URL (host.docker.internal) is returned unchanged."
+        "host.docker.internal and loopback hosts are rewritten to the configured gateway."
     ),
     "parameters": {
         "type": "object",
@@ -319,26 +389,39 @@ def download_file(ctx: dict, url: str, path: str) -> str:
     return json.dumps({"path": path, "bytes": len(data), "media_type": mime}, ensure_ascii=False)
 
 
-def _fetch_bytes(url: str) -> bytes:
+def _read_http(url: str) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": "agent"})
     opener = urllib.request.build_opener(_HttpOnlyRedirect())
+    with opener.open(request, timeout=30) as response:
+        chunks = []
+        total = 0
+        while True:
+            block = response.read(64 * 1024)
+            if not block:
+                break
+            total += len(block)
+            if total > _MAX_IMAGE:
+                raise ValueError("image is larger than 15MB")
+            chunks.append(block)
+    return b"".join(chunks)
+
+
+def _fetch_bytes(url: str) -> bytes:
+    """GET url. One https connection-refused failure is retried over http."""
+    fallback = _http_fallback(url)
     try:
-        with opener.open(request, timeout=30) as response:
-            chunks = []
-            total = 0
-            while True:
-                block = response.read(64 * 1024)
-                if not block:
-                    break
-                total += len(block)
-                if total > _MAX_IMAGE:
-                    raise ValueError("image is larger than 15MB")
-                chunks.append(block)
+        return _read_http(url)
+    except urllib.error.HTTPError as exc:
+        raise ValueError(f"HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        if fallback is None or not _connection_refused(exc):
+            raise ValueError(str(exc.reason)) from exc
+    try:
+        return _read_http(fallback)
     except urllib.error.HTTPError as exc:
         raise ValueError(f"HTTP {exc.code}") from exc
     except urllib.error.URLError as exc:
         raise ValueError(str(exc.reason)) from exc
-    return b"".join(chunks)
 
 
 class _HttpOnlyRedirect(urllib.request.HTTPRedirectHandler):

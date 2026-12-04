@@ -8,7 +8,8 @@ PUBLISH_ARTIFACT_SCHEMA = {
     "name": "publish_artifact",
     "description": (
         "Publish a snapshot of a finished workspace file for the user to download. "
-        "Share the returned download_url or local_path in your final answer."
+        "Share only the returned download_url in your final answer. "
+        "Do not paste local_path or an /api/v1/ path."
     ),
     "parameters": {
         "type": "object",

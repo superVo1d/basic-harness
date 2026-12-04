@@ -55,6 +55,8 @@ class Settings(BaseSettings):
     # Hostname a container uses to reach services registered as loopback. Empty
     # leaves loopback MCP URLs untouched (agent and service share a host/network).
     mcp_host_gateway: str = ""
+    # Public origin for artifact links. Empty keeps download_url root-relative.
+    artifact_base_url: str = ""
 
     # Postgres. Empty keeps the file-backed single-user mode.
     database_url: str = ""

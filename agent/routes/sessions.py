@@ -13,7 +13,11 @@ from agent import mcp as mcp_module
 from agent.auth import current_user_id
 from agent.http.common import ID_RE, LIVE_TRANSCRIPTS, as_bool, body, error, lock
 from agent.repos import sessions as sessions_repo
-from agent.routes.artifacts import handle_download_artifact, handle_list_artifacts
+from agent.routes.artifacts import (
+    handle_download_artifact,
+    handle_list_artifacts,
+    handle_public_artifact,
+)
 from agent.routes.common import stored
 from agent.routes.profiles import preview, stored_profile
 from agent.routes.serializers import session_row, with_tool_titles
@@ -37,9 +41,17 @@ def register(app: web.Application) -> None:
         "/api/v1/sessions/{session_id}/attachments",
         attachments_module.handle_attachments,
     )
+    app.router.add_get(
+        "/api/v1/sessions/{session_id}/attachments/{name}",
+        attachments_module.handle_attachment_file,
+    )
     app.router.add_get("/api/v1/sessions/{session_id}/artifacts", handle_list_artifacts)
     app.router.add_get(
         "/api/v1/sessions/{session_id}/artifacts/{artifact_id}", handle_download_artifact
+    )
+    app.router.add_get(
+        "/artifacts/{session_id}/{artifact_id}/{filename}",
+        handle_public_artifact,
     )
     app.router.add_post(
         "/api/v1/sessions/{session_id}/stop", handle_stop_session

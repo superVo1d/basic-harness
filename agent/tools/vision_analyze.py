@@ -12,7 +12,14 @@ from PIL import Image
 
 from agent.inference import call_vqa_model
 from agent.registry import tool
-from agent.tools.files import _MAX_IMAGE, _resolve, host_visible_url, image_mime
+from agent.tools.files import (
+    _MAX_IMAGE,
+    _connection_refused,
+    _http_fallback,
+    _resolve,
+    host_visible_url,
+    image_mime,
+)
 from agent.utils import run_sync
 from agent.workspace import current_session_id
 
@@ -30,7 +37,7 @@ VISION_ANALYZE_SCHEMA = {
         "(the path returned by download_file, relative or absolute inside the workspace). "
         "A source that cannot be loaded is listed in failures; the rest are still answered. "
         "A picture whose long side is over 1024 pixels is scaled down to 1024 before the model sees it. "
-        "A container-only URL (host.docker.internal) is returned unchanged."
+        "host.docker.internal and loopback hosts are rewritten to the configured gateway."
     ),
     "parameters": {
         "type": "object",
@@ -98,8 +105,7 @@ def _local_bytes(path: str, session_id: str | None = None) -> bytes:
     return data
 
 
-async def _remote_bytes(url: str) -> bytes:
-    url = host_visible_url(url)
+async def _read_remote(url: str) -> bytes:
     timeout = aiohttp.ClientTimeout(total=30)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.get(url) as response:
@@ -109,6 +115,18 @@ async def _remote_bytes(url: str) -> bytes:
     if len(data) > _MAX_IMAGE:
         raise ValueError("image is larger than 15MB")
     return data
+
+
+async def _remote_bytes(url: str) -> bytes:
+    """GET url. One https connection-refused failure is retried over http."""
+    url = host_visible_url(url)
+    fallback = _http_fallback(url)
+    try:
+        return await _read_remote(url)
+    except Exception as exc:
+        if fallback is None or not _connection_refused(exc):
+            raise
+    return await _read_remote(fallback)
 
 
 def _load(source: str, session_id: str) -> str:

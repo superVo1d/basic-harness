@@ -14,12 +14,15 @@ import mimetypes
 import os
 import re
 from pathlib import Path
+from urllib.parse import quote
 
 from aiohttp import web
+from PIL import Image, ImageOps
 
 from agent import db
-from agent.config import Settings
+from agent.config import BASE_PATH, Settings
 from agent.http.common import ID_RE as _ID_RE
+from agent.tools.files import image_mime
 from agent.workspace import workspace_path
 
 logger = logging.getLogger(__name__)
@@ -29,7 +32,11 @@ settings = Settings()
 UPLOADS_DIR = "attachments"
 REF_PREFIX = "@file:"
 _CHUNK_BYTES = 1024 * 1024
-_SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+_THUMB_EDGE = 256
+# Letters and digits from any script stay. Separators and punctuation collapse
+# so the basename cannot leave the uploads directory. ASCII-only used to turn
+# «билет.png» into «.png».
+_SAFE_NAME = re.compile(r"[^\w.-]+")
 _MAX_NAME_CHARS = 120
 _MAX_NAME_ATTEMPTS = 1000
 _AUTH_SCHEME = "Bearer "
@@ -54,7 +61,10 @@ def _authorized(request: web.Request) -> bool:
 
 
 def _safe_name(value: str) -> str:
-    """A basename every workspace path can hold: no separators, no ``..``, bounded length."""
+    """A basename every workspace path can hold: no separators, no ``..``, bounded length.
+
+    Unicode letters stay. A Cyrillic name is a real filename, not noise to strip.
+    """
     name = Path(str(value or "attachment"))
     stem = _SAFE_NAME.sub("-", name.stem).strip(".-") or "attachment"
     suffix = _SAFE_NAME.sub("-", name.suffix).rstrip(".-")
@@ -168,6 +178,92 @@ async def handle_attachments(request: web.Request) -> web.Response:
         "attachments": saved,
         "refs": [f"{REF_PREFIX}{row['path']}" for row in saved],
     })
+
+
+def _attachment_path(session_id: str, name: str) -> Path | None:
+    """A stored upload, or None when the name leaves the attachments directory."""
+    if _ID_RE.fullmatch(session_id) is None:
+        return None
+    if not name or name.startswith(".") or _SAFE_NAME.search(name):
+        return None
+    root = (BASE_PATH / "data" / "workspaces" / session_id / UPLOADS_DIR).resolve()
+    target = (root / name).resolve()
+    if target.parent != root or not target.is_file():
+        return None
+    return target
+
+
+def _thumb_cache(session_id: str, name: str) -> Path:
+    return BASE_PATH / "data" / "attachment-thumbs" / session_id / f"{name}.jpg"
+
+
+def _jpeg_thumb(source: Path, cache: Path) -> bytes:
+    """A small JPEG of an uploaded image, reused until the file changes."""
+    if cache.is_file() and cache.stat().st_mtime >= source.stat().st_mtime:
+        return cache.read_bytes()
+    with Image.open(source) as image:
+        image = ImageOps.exif_transpose(image) or image
+        if image.mode in ("RGBA", "LA") or (
+            image.mode == "P" and "transparency" in image.info
+        ):
+            rgba = image.convert("RGBA")
+            background = Image.new("RGB", rgba.size, (255, 255, 255))
+            background.paste(rgba, mask=rgba.getchannel("A"))
+            image = background
+        else:
+            image = image.convert("RGB")
+        image.thumbnail((_THUMB_EDGE, _THUMB_EDGE))
+        cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        image.save(cache, format="JPEG", quality=80)
+    return cache.read_bytes()
+
+
+def _inline(path: Path, body: bytes | None, content_type: str) -> web.Response:
+    quoted = quote(path.name, safe="")
+    headers = {
+        "Content-Type": content_type,
+        "Content-Disposition": f"inline; filename*=UTF-8''{quoted}",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=86400",
+    }
+    if body is not None:
+        return web.Response(body=body, headers=headers)
+    return web.FileResponse(path, headers=headers)
+
+
+async def handle_attachment_file(request: web.Request) -> web.Response:
+    """``GET /api/v1/sessions/{session_id}/attachments/{name}``.
+
+    ``thumb=1`` returns a small JPEG when the file is an image. The chat uses
+    that URL after a reload, so a preview does not depend on the browser.
+    """
+    if not _authorized(request):
+        return _error("unauthorized", 401)
+    session_id = request.match_info.get("session_id", "")
+    name = request.match_info.get("name", "")
+    if db.configured():
+        from agent.routes.common import stored
+
+        _, failure = await stored(session_id)
+        if failure is not None:
+            return failure
+    elif _ID_RE.fullmatch(session_id) is None:
+        return _error("Invalid session ID", 400)
+    target = _attachment_path(session_id, name)
+    if target is None:
+        return _error("not found", 404)
+    with target.open("rb") as handle:
+        mime = image_mime(handle.read(16))
+    thumb = request.rel_url.query.get("thumb", "") in {"1", "true"}
+    if thumb and mime:
+        try:
+            data = _jpeg_thumb(target, _thumb_cache(session_id, name))
+        except (OSError, ValueError) as exc:
+            logger.warning("attachment thumb failed session=%s name=%s: %s", session_id, name, exc)
+        else:
+            return _inline(target, data, "image/jpeg")
+    content_type = mime or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+    return _inline(target, None, content_type)
 
 
 def _request_cap() -> int:

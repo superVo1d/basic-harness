@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import copy
 import json
 import logging
 import os
@@ -147,6 +148,118 @@ def _adapt_file_paths(session_id: str, args: dict, props: dict) -> str | None:
     return None
 
 
+_PASTED_BYTES = (
+    "pass the workspace path in file_path or file_paths, "
+    "for example attachments/shot.png. Do not send image_base64."
+)
+_PATH_DESC = (
+    "Path of an image in this session workspace, such as attachments/shot.png. "
+    "The runtime reads the file and sends the bytes."
+)
+_PATHS_DESC = (
+    "Workspace image paths, such as attachments/shot.png. "
+    "The runtime reads each file and sends the bytes."
+)
+_IMAGE_NOTE = (
+    "A workspace image is a path such as attachments/shot.png in file_path or "
+    "file_paths. The runtime reads the file and sends the bytes. Do not put "
+    "image_base64, a data URL, or file contents in the arguments. A remote "
+    "picture stays in urls or image_url."
+)
+_DESCRIPTION_FIXES = (
+    (
+        "A client workspace file is not on that disk: send it in images as image_base64. ",
+        "A workspace file goes in file_paths. The runtime reads it and sends the bytes. ",
+    ),
+    (
+        "A remote client sends image_url (http or https) or image_base64. ",
+        "A remote picture is image_url (http or https). A workspace picture is file_path. ",
+    ),
+    (
+        "file_path is only a file on this MCP server, not a path on the client's machine. ",
+        "file_path is a workspace path such as attachments/shot.png. The runtime reads the file. ",
+    ),
+    (
+        "Off the task pass image_url, image_base64, or file_path",
+        "Off the task pass image_url or a workspace file_path",
+    ),
+)
+
+
+def _schema_takes_bytes(props: dict) -> bool:
+    if "image_base64" in props:
+        return True
+    return _images_accept_bytes(props)
+
+
+def _model_sent_bytes(args: dict) -> bool:
+    raw = args.get("image_base64")
+    if isinstance(raw, str) and raw.strip():
+        return True
+    images = args.get("images")
+    if not isinstance(images, list):
+        return False
+    return any(
+        isinstance(item, dict)
+        and isinstance(item.get("image_base64"), str)
+        and item["image_base64"].strip()
+        for item in images
+    )
+
+
+def _drop_required(schema: dict, name: str) -> None:
+    required = schema.get("required")
+    if isinstance(required, list) and name in required:
+        kept = [item for item in required if item != name]
+        if kept:
+            schema["required"] = kept
+        else:
+            schema.pop("required", None)
+
+
+def present_workspace_images(description: str, parameters: dict) -> tuple[str, dict]:
+    """Hide image bytes from the model and point it at a workspace path.
+
+    The stored MCP schema still accepts image_base64. This copy is what the
+    model reads: it passes attachments/shot.png, and the runtime fills the bytes.
+    """
+    if not isinstance(parameters, dict):
+        return description, parameters
+    props = parameters.get("properties")
+    if not isinstance(props, dict) or not _schema_takes_bytes(props):
+        return description, parameters
+    shown = copy.deepcopy(parameters)
+    fields = shown.get("properties")
+    if not isinstance(fields, dict):
+        return description, parameters
+    fields.pop("image_base64", None)
+    _drop_required(shown, "image_base64")
+    images = fields.get("images")
+    item_props = {}
+    if isinstance(images, dict):
+        items = images.get("items")
+        if isinstance(items, dict) and isinstance(items.get("properties"), dict):
+            item_props = items["properties"]
+    if "image_base64" in item_props:
+        fields.pop("images", None)
+        _drop_required(shown, "images")
+    if "file_path" in fields and isinstance(fields["file_path"], dict):
+        fields["file_path"]["description"] = _PATH_DESC
+    elif "file_paths" not in fields:
+        fields["file_path"] = {"type": "string", "description": _PATH_DESC}
+    if "file_paths" in fields and isinstance(fields["file_paths"], dict):
+        fields["file_paths"]["description"] = _PATHS_DESC
+    filename = fields.get("filename")
+    if isinstance(filename, dict) and "image_base64" in str(filename.get("description") or ""):
+        filename["description"] = "Optional filename. The workspace path supplies one."
+    text = description
+    for old, new in _DESCRIPTION_FIXES:
+        text = text.replace(old, new)
+    if _IMAGE_NOTE not in text:
+        text = f"{text}\n{_IMAGE_NOTE}" if text else _IMAGE_NOTE
+    return text, shown
+
+
 def adapt_workspace_image(session_id: str, tool: dict, arguments: dict) -> tuple[dict, str | None]:
     """Send a workspace image as base64 when the MCP tool can take bytes.
 
@@ -155,12 +268,16 @@ def adapt_workspace_image(session_id: str, tool: dict, arguments: dict) -> tuple
     value is moved to `image_url`. A path that is not in the workspace is
     left alone so a server-local file still works. `file_paths` entries that
     are workspace files move into `images` when that list accepts bytes.
+    Bytes the model pasted itself are refused: a copied base64 string is
+    truncated long before it reaches the server.
     """
     args = dict(arguments or {})
     schema = tool.get("inputSchema") if isinstance(tool, dict) else None
     props = schema.get("properties") if isinstance(schema, dict) else None
     if not isinstance(props, dict):
         return args, None
+    if _schema_takes_bytes(props) and _model_sent_bytes(args):
+        return args, _PASTED_BYTES
     error = _adapt_file_paths(session_id, args, props)
     if error:
         return args, error
@@ -845,6 +962,7 @@ def _schemas(server_name: str, tools: dict[str, dict]) -> list[dict]:
         parameters = tool.get("inputSchema")
         if not isinstance(parameters, dict):
             parameters = {"type": "object", "properties": {}}
+        description, parameters = present_workspace_images(description, parameters)
         rows.append({
             "type": "function",
             "name": f"{server_name}__{tool['name']}",

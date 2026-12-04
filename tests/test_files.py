@@ -43,17 +43,21 @@ class ReadFilePageTests(unittest.TestCase):
         self.assertEqual(rest["content"], "4|line 4\n5|line 5")
         self.assertNotIn("next_offset", rest)
 
-    def test_a_long_line_stops_inside_the_character_budget(self):
-        (self.root / "wide.txt").write_text("x" *
-                                            (_MAX_READ_CHARS + 50) + "\nsecond", encoding="utf-8")
+    def test_a_long_line_is_cut_and_the_next_line_stays(self):
+        (self.root / "wide.txt").write_text(
+            "x" * (_MAX_READ_CHARS + 50) + "\nsecond",
+            encoding="utf-8",
+        )
         page = json.loads(call_tool(
             "read_file",
             {"path": "wide.txt"},
             {"session_id": self.session_id},
         ))
         self.assertTrue(page["truncated"])
-        self.assertLessEqual(len(page["content"]), _MAX_READ_CHARS)
-        self.assertEqual(page["next_offset"], 2)
+        self.assertIn("…[line truncated]", page["content"])
+        self.assertIn("2|second", page["content"])
+        self.assertNotIn("next_offset", page)
+        self.assertLess(len(page["content"]), 4000)
         self.assertTrue(page["content"].startswith("1|"))
 
 

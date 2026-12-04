@@ -64,6 +64,42 @@ class DiscoveryTests(unittest.TestCase):
             "demo__echo", {"text": "ping"}, {"session_id": "s"})
         self.assertEqual(payload["results"][0]["content"], "ping:1")
 
+    def test_tool_call_accepts_a_json_string(self):
+        one = json.dumps({"name": "demo__echo", "arguments": {"text": "ping"}})
+        many = json.dumps([{
+            "name": "demo__echo",
+            "arguments": json.dumps({"text": "pong"}),
+        }])
+        with patch("agent.registry.call_tool", return_value="ok") as call:
+            first = json.loads(dispatch(
+                "tool_call", {"calls": one}, [_tool("demo__echo")], "s"))
+            second = json.loads(dispatch(
+                "tool_call", {"calls": many}, [_tool("demo__echo")], "s"))
+        self.assertEqual(first["results"][0]["content"], "ok")
+        self.assertEqual(second["results"][0]["content"], "ok")
+        self.assertEqual(call.call_args_list[1].args[1], {"text": "pong"})
+        broken = json.loads(dispatch(
+            "tool_call", {"calls": "not-json"}, [_tool("demo__echo")], "s"))
+        self.assertEqual(broken["error"], "calls is required and must be an array")
+
+    def test_unknown_tool_call_name_asks_for_search(self):
+        with patch("agent.registry.call_tool") as call:
+            payload = json.loads(dispatch(
+                "tool_call",
+                {"calls": [{"name": "read_file", "arguments": {}}]},
+                [_tool("demo__echo")],
+                "s",
+            ))
+        call.assert_not_called()
+        message = payload["results"][0]["error"]
+        self.assertIn("read_file", message)
+        self.assertIn("deferred catalog", message)
+        self.assertIn("tool_search", message)
+        lowered = message.lower()
+        self.assertNotIn("built-in", lowered)
+        self.assertNotIn("builtin", lowered)
+        self.assertNotIn("directly", lowered)
+
     def test_a_huge_catalog_collapses_to_server_names(self):
         deferred = [_tool(f"cloud__tool_{index:04d}", "x" * 40)
                     for index in range(1200)]
