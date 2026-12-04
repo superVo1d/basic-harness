@@ -20,10 +20,10 @@ from aiohttp import web
 from PIL import Image, ImageOps
 
 from agent import db
-from agent.config import BASE_PATH, Settings
+from agent import workspace
+from agent.config import Settings
 from agent.http.common import ID_RE as _ID_RE
 from agent.tools.files import image_mime
-from agent.workspace import workspace_path
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +145,7 @@ async def handle_attachments(request: web.Request) -> web.Response:
     if request.content_length and request.content_length > _request_cap():
         return _error("request is too large", 413)
 
-    root = workspace_path(session_id) / UPLOADS_DIR
+    root = workspace.workspace_path(session_id) / UPLOADS_DIR
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     saved: list[dict] = []
@@ -186,7 +186,7 @@ def _attachment_path(session_id: str, name: str) -> Path | None:
         return None
     if not name or name.startswith(".") or _SAFE_NAME.search(name):
         return None
-    root = (BASE_PATH / "data" / "workspaces" / session_id / UPLOADS_DIR).resolve()
+    root = (workspace.BASE_PATH / "data" / "workspaces" / session_id / UPLOADS_DIR).resolve()
     target = (root / name).resolve()
     if target.parent != root or not target.is_file():
         return None
@@ -194,7 +194,7 @@ def _attachment_path(session_id: str, name: str) -> Path | None:
 
 
 def _thumb_cache(session_id: str, name: str) -> Path:
-    return BASE_PATH / "data" / "attachment-thumbs" / session_id / f"{name}.jpg"
+    return workspace.BASE_PATH / "data" / "attachment-thumbs" / session_id / f"{name}.jpg"
 
 
 def _jpeg_thumb(source: Path, cache: Path) -> bytes:
